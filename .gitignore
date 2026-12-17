@@ -1,0 +1,13 @@
+# Secrets: never commit (passwords live only in Kubernetes Secrets)
+.env
+*.pem
+*.key
+kubeconfig*
+
+# Helm
+helm/**/charts/*.tgz
+
+# Editor / OS
+.vscode/
+.idea/
+.DS_Store
