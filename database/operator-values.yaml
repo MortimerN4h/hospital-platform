@@ -1,0 +1,44 @@
+# mariadb-operator, chart mariadb-operator/mariadb-operator 26.10.2 (step 1b).
+#   helm show values mariadb-operator/mariadb-operator --version 26.10.2
+# The CRDs come from a SEPARATE chart (mariadb-operator-crds), installed first.
+# Only the keys that matter here are listed; every value is the chart default unless the comment says otherwise.
+
+crds:
+  enabled: false              # default. CRDs are installed by the mariadb-operator-crds chart instead
+
+image:
+  repository: ghcr.io/mariadb-operator/mariadb-operator   # default
+  tag: ""                     # default: chart appVersion = 26.10.2
+  pullPolicy: IfNotPresent    # default
+
+logLevel: INFO                # default
+clusterName: cluster.local    # default: cluster DNS domain (RKE2 uses cluster.local)
+currentNamespaceOnly: false   # default: watch MariaDB objects in ALL namespaces (the cluster lives in ns "mariadb")
+
+ha:
+  enabled: false              # default: 1 operator pod. If it is down, running databases keep working; only changes/failover wait
+  replicas: 3                 # default, used only when ha.enabled=true
+
+metrics:
+  enabled: false              # default. Turned on in the Monitoring phase (needs Prometheus Operator CRDs for ServiceMonitor)
+
+resources: {}                 # default: no request/limit. Operator uses very little CPU; no request = takes no reserved room on any node
+
+pdb:
+  enabled: false              # default
+
+# Admission webhook: checks MariaDB/Database/User... objects BEFORE they are saved (e.g. rejects an even replica count).
+webhook:
+  enabled: true               # default
+  cert:
+    certManager:
+      enabled: false          # default: no cert-manager; the cert-controller below issues the webhook certificate
+  port: 9443                  # default
+  resources: {}               # default
+
+# Issues and renews the TLS certificate of the webhook (replaces cert-manager).
+certController:
+  enabled: true               # default
+  caLifetime: 26280h          # default: CA valid 3 years
+  certLifetime: 2160h         # default: certificate valid 90 days, renewed automatically
+  resources: {}               # default
