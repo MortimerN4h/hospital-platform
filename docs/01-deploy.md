@@ -30,11 +30,11 @@ DevOps không chọn được.
 flowchart TD
   B["trình duyệt"] -- "kubectl port-forward" --> S["Service openemr :80"] --> O["Pod OpenEMR<br/>(1 pod, worker)"]
   O --- SITES[("PVC sites<br/>Longhorn 3 bản sao, RWO")]
-  O -- "SQL :3306" --> PS["Service mariadb-primary<br/>(operator trỏ vào 1 pod, mặc định mariadb-0)"]
+  O -- "SQL :3306" --> PS["Service mariadb-primary<br/>(operator trỏ vào pod primary, ban đầu mariadb-0)"]
   PS --> M0
-  subgraph G["Galera: mỗi pod 1 PVC longhorn-db (1 bản sao, vì Galera tự nhân bản dữ liệu)"]
-    M0[("mariadb-0<br/>master")] <-->|"đồng bộ"| M1[("mariadb-1<br/>worker")]
-    M1 <-->|"đồng bộ"| M2[("mariadb-2<br/>worker-2")]
+  subgraph G["Replication semi-sync: mỗi pod 1 PVC longhorn-db (1 bản sao, vì MariaDB tự nhân bản dữ liệu)"]
+    M0[("mariadb-0 primary<br/>(ghi)")] -->|"binlog (GTID)"| M1[("mariadb-1 replica<br/>(chỉ đọc)")]
+    M0 -->|"binlog (GTID)"| M2[("mariadb-2 replica<br/>(chỉ đọc)")]
   end
 ```
 
@@ -44,7 +44,7 @@ flowchart TD
 |---|---|---|
 | Image app | `openemr/openemr:8.6.0` | Bản ổn định mới nhất (= tag `latest` lúc viết). Ghim version, không dùng `latest` |
 | Operator DB | [mariadb-operator](https://github.com/mariadb-operator/mariadb-operator) 26.10.2 (MIT) | MariaDB là DB mặc định của OpenEMR. Operator này khai báo được `Database`, `User`, `Grant`, `Backup` bằng YAML, giống cách CloudNativePG làm với Postgres |
-| Chế độ HA | **Galera 3 pod**, mỗi node 1 pod (gồm cả master). Operator tự chuyển `mariadb-primary` sang pod khác khi primary chết | Giống pg/mongo: 3 member, cần đa số (2/3). Ban đầu định dùng replication 2 pod vì master hết CPU request; sau khi đo mức dùng thật (1b) thì giảm request để vừa master. Xem "Đổi plan" ở 1b |
+| Chế độ HA | **Replication semi-sync 3 pod** (1 primary + 2 replica), mỗi node 1 pod (gồm cả master). Primary chết → operator đẩy replica mới nhất lên, `mariadb-primary` tự trỏ theo | Giống `pg`. Đi qua 3 lần đổi: replication 2 pod (1a, master hết CPU request) → Galera 3 pod (1b, sau khi giảm request) → replication 3 pod (1c, vì **OpenEMR chưa chạy được trên Galera**). Bản K8s chính thức của OpenEMR cũng dùng replication semi-sync |
 | Tài khoản DB | Lần cài đầu, OpenEMR dùng **tài khoản root** để tự tạo DB `openemr` + user `openemr` | Script cài của image không có biến môi trường nào để bỏ root. Mật khẩu root chỉ nằm trong Secret. Phase DevSecOps sẽ siết lại |
 | Volume app | PVC `sites` 2 Gi, StorageClass `longhorn` (3 bản sao), RWO, Deployment strategy `Recreate` | Giống filestore Odoo: bản duy nhất của file → cần Longhorn nhân bản. RWO + Recreate để tránh lỗi Multi-Attach |
 | Log | Không dùng PVC cho `/var/log`, xem bằng `kubectl logs` | Compose mẫu có volume log, nhưng trên K8s sẽ gom log tập trung ở phase Logging |
@@ -57,7 +57,7 @@ flowchart TD
 |---|---|
 | **1a** | Khởi tạo repo, kiểm tra cluster, đọc giao diện vận hành của OpenEMR, ngân sách tài nguyên, chọn version |
 | 1b | Giảm CPU request của `pg` để master có chỗ, cài mariadb-operator (chart CRD + chart operator) |
-| 1c | Dựng cluster MariaDB Galera 3 pod, kiểm tra đồng bộ |
+| 1c | Dựng cluster MariaDB replication 3 pod, kiểm tra chép dữ liệu |
 | 1d | Viết Helm chart OpenEMR, cài, đăng nhập, tạo dữ liệu mẫu (bệnh nhân, lịch hẹn) |
 | 1e | Test HA: xoá pod, đổi primary MariaDB, tắt 1 worker |
 
@@ -168,9 +168,9 @@ Hệ quả quan trọng cho K8s:
 | Thành phần | Version | Lý do |
 |---|---|---|
 | OpenEMR | `openemr/openemr:8.6.0` | Bản ổn định mới nhất, release `v8_6_0` (09/12) |
-| MariaDB | ~~`mariadb:11.8`~~ → **`mariadb:12.3.4`** (chốt ở 1b) | Tạm chọn 11.8 (LTS). Ở 1b kiểm tra: operator 26.10.2 mặc định `mariadb:12.3.3`, compose production của OpenEMR dùng `12.3.4`, và `12.3.4` đang là tag `lts` trên Docker Hub → chọn `12.3.4` |
+| MariaDB | **`mariadb:11.8.10`** (chốt ở 1c) | 11.8 là LTS. Ở 1b định chọn `12.3.4` (compose production của OpenEMR), nhưng ở 1c thấy **bản K8s chính thức của OpenEMR** (repo `openemr-devops`, cùng operator 26.10.2) chạy `11.8.10` → chọn theo bản đã được kiểm chứng trên K8s |
 | mariadb-operator | chart `mariadb-operator-crds` + `mariadb-operator` 26.10.2 | Bản mới nhất, cần Kubernetes ≥ 1.26 (cluster đang 1.36) |
-| Cluster MariaDB | chart `mariadb-cluster` 26.10.2 | Chart chính thức của operator. Mặc định của chart là Galera 3 pod (đúng plan sau khi đổi ở 1b) |
+| Cluster MariaDB | chart `mariadb-cluster` 26.10.2 | Chart chính thức của operator. Mặc định của chart là Galera 3 pod → phải tắt Galera, bật replication (1c) |
 
 Xem tag có sẵn (không cần đăng nhập):
 ```bash
@@ -203,7 +203,10 @@ Bước 1a **chưa tạo gì trên cluster**, chỉ kiểm tra và chuẩn bị.
 
 ## 1b. Đổi plan, giảm CPU request của `pg`, cài mariadb-operator
 
-### Đổi plan: Galera 3 pod thay vì replication 2 pod
+### Đổi plan: 3 pod thay vì 2
+
+> **Cập nhật ở 1c:** phần dưới chọn Galera, nhưng sau đó phát hiện OpenEMR 8.6.0 chưa chạy được trên Galera → dùng
+> **replication 3 pod**. Phần đo đạc và ngân sách request vẫn giữ nguyên. Lý do xem đầu mục 1c.
 
 Ở 1a, master đã đặt chỗ 98% CPU nên plan ban đầu là MariaDB 2 pod chỉ trên worker. Nhưng **mức dùng thật** thấp hơn nhiều
 (`kubectl top`, lúc rảnh, 17/12):
@@ -322,7 +325,7 @@ kubectl -n mariadb-system get pods -o wide      # 3 pod Running
 | Pod | Việc |
 |---|---|
 | `mariadb-operator-...` | Controller: thấy object `MariaDB` → tạo StatefulSet, Service, Secret, ConfigMap, PVC...; theo dõi Galera, tự failover, tự recovery |
-| `mariadb-operator-webhook-...` | **Admission webhook**: API server hỏi nó trước khi lưu object (vd. từ chối `replicas: 2` với Galera vì số chẵn) |
+| `mariadb-operator-webhook-...` | **Admission webhook**: API server hỏi nó trước khi lưu object (vd. từ chối object bật cùng lúc cả Galera lẫn replication, xem 1c) |
 | `mariadb-operator-cert-controller-...` | Tự cấp và gia hạn chứng chỉ TLS cho webhook (API server chỉ gọi webhook qua HTTPS). Thay cho cert-manager |
 
 So với 2 operator đã dùng:
@@ -338,7 +341,7 @@ Kiểm tra:
 kubectl -n mariadb-system logs deploy/mariadb-operator --tail=20      # không có dòng "error" lặp lại
 kubectl -n mariadb-system logs deploy/mariadb-operator-cert-controller --tail=20   # có dòng tạo/cập nhật certificate
 kubectl get validatingwebhookconfiguration | grep mariadb             # webhook đã đăng ký với API server
-kubectl explain mariadb.spec.galera.primary                           # đọc tài liệu field ngay trên cluster
+kubectl explain mariadb.spec.replication.primary                      # đọc tài liệu field ngay trên cluster
 ```
 - `kubectl explain <loại>.<đường.dẫn>`: in mô tả field lấy từ schema của CRD (giống `api_reference.md` của operator).
   Field `podIndex` (pod nào làm primary) và `autoFailover` (tự đổi primary) sẽ dùng ở 1c và 1e.
@@ -362,3 +365,193 @@ git add task_week2/postgres/cluster-values.yaml
 git commit -m "Lower Postgres CPU request to measured usage"
 git push
 ```
+
+---
+
+## 1c. Dựng cluster MariaDB (replication 3 pod)
+
+### Vì sao bỏ Galera (bài học)
+
+Khi viết file cấu hình, kiểm tra schema của OpenEMR bản `v8_6_0` (`sql/database.sql`):
+- 293 bảng, đều InnoDB, nhưng **45 bảng không có PRIMARY KEY**, gồm cả bảng trung tâm `patient_data`.
+- Galera nhân bản theo từng dòng và **cần PRIMARY KEY** để làm việc đó. Chính đội OpenEMR ghi trong issue
+  [openemr#15245](https://github.com/openemr/openemr/pull/15245): *"Even primary-pinned Galera won't work without
+  [PRIMARY KEY migration]"*. PR thêm khoá cho 45 bảng ([#15246](https://github.com/openemr/openemr/pull/15246)) chưa merge.
+- Bản Kubernetes chính thức của OpenEMR ([openemr-devops](https://github.com/openemr/openemr-devops), thư mục
+  `kubernetes/mysql/`) dùng **cùng operator 26.10.2, chế độ replication semi-sync**, image `mariadb:11.8.10`.
+
+→ Dùng **replication 3 pod**, bám theo bản chính thức (họ dùng 2 pod, mình dùng 3 vì đã dọn chỗ trên master ở 1b).
+Bài học: **trước khi chọn kiểu HA cho database, kiểm tra app có hỗ trợ không** (schema, tài liệu, issue của app).
+
+### Replication MariaDB so với CNPG
+
+Cùng ý tưởng: **1 primary nhận ghi, 2 replica chép lại và chỉ cho đọc**. Khác ở chi tiết:
+
+| | `pg` (CNPG) | `mariadb` (mariadb-operator) |
+|---|---|---|
+| Chép cái gì | **WAL**: nhật ký thay đổi ở mức trang dữ liệu | **Binlog** (dạng `row`): nhật ký từng dòng bị thêm/sửa/xoá, đánh số bằng **GTID** (mã giao dịch toàn cục, vd. `0-10-155`) |
+| Chờ replica không | Mặc định không chờ (bất đồng bộ) | **Semi-sync `AfterSync`**: commit chỉ trả về khi ≥ 1 replica đã nhận → failover không mất giao dịch đã commit. Replica im quá 10 s thì primary tạm về bất đồng bộ để không treo |
+| Replica có ghi được không | Không (hot standby) | Không: `read_only=ON` (**trừ root**, xem bước 5) |
+| Ai chọn primary mới | Operator + instance manager trong pod | Operator (qua container `agent` trong pod): chọn replica Ready có GTID cao nhất. Không có bỏ phiếu đa số như Mongo |
+| Pod | Operator tự tạo pod `pg-1..3` | **StatefulSet** `mariadb` → `mariadb-0..2` |
+| Service | `pg-rw` (ghi), `pg-ro` (replica), `pg-r` (tất cả) | `mariadb-primary` (ghi), `mariadb-secondary` (replica), `mariadb` (tất cả) |
+| Dựng lại replica hỏng | `kubectl cnpg destroy` (1 lệnh) | Operator làm được nếu có khai báo nguồn sao lưu (`replica.bootstrapFrom` + `PhysicalBackup`) → **phase Backup**. Hiện chưa có → xoá PVC + pod bằng tay như StatefulSet thường |
+
+```mermaid
+flowchart LR
+  APP["OpenEMR"] -- "ghi + đọc" --> PS["Service mariadb-primary"] --> M0[("mariadb-0<br/>primary")]
+  M0 -- "binlog, chờ ≥ 1 ACK (semi-sync)" --> M1[("mariadb-1<br/>replica, read_only")]
+  M0 -- "binlog, chờ ≥ 1 ACK (semi-sync)" --> M2[("mariadb-2<br/>replica, read_only")]
+  SS["Service mariadb-secondary"] --> M1
+  SS --> M2
+  OP["mariadb-operator"] -. "theo dõi, failover:<br/>đổi podIndex, trỏ lại Service" .-> M0
+```
+
+### 1. Namespace + Secret mật khẩu root
+
+```bash
+kubectl create namespace mariadb
+kubectl -n mariadb create secret generic mariadb-root --from-literal=password="$(openssl rand -hex 16)"
+kubectl -n mariadb get secret mariadb-root          # chỉ xem tên + số key (DATA 1), không xem nội dung
+```
+- `openssl rand -hex 16`: 16 byte ngẫu nhiên viết dạng hex (32 ký tự). Chạy ngay trong lệnh nên mật khẩu không hiện
+  trên màn hình, không nằm trong file nào. Ở 1d sẽ chép Secret này sang namespace của OpenEMR (installer cần root).
+- Không tạo Secret cho user replication: operator tự sinh `mariadb-repl-password` (ngẫu nhiên).
+
+### 2. File values
+
+[`database/cluster-values.yaml`](../database/cluster-values.yaml). Chart `mariadb-cluster` chỉ sinh **1 object
+`kind: MariaDB`**, chép nguyên khối `mariadb:` thành `spec`; mọi thứ còn lại do operator tạo. Các chỗ đáng chú ý:
+
+| Field | Giá trị | Vì sao |
+|---|---|---|
+| `galera.enabled` | `false` | **Chart mặc định bật Galera**, Helm **gộp** values của mình vào values mặc định → nếu chỉ ghi `replication.enabled: true` thì thành bật cả 2. Lúc chạy thử, webhook từ chối: *"you may only enable one HA method at a time"* |
+| `replicas` | `3` | 1 primary + 2 replica (mặc định 1 = server đơn) |
+| `replication.semiSyncWaitPoint` | `AfterSync` | Mặc định `AfterCommit` (commit xong mới chờ replica → có lúc client đã thấy dữ liệu mà replica chưa có). `AfterSync` = như bản chính thức của OpenEMR |
+| `replication.primary.autoFailover` | `true` (mặc định) | Primary chết → tự đẩy replica lên |
+| `replication.agent.resources` | 10m / 64 Mi | Container phụ `agent` không có request mặc định |
+| `resources` | 40m / 512 Mi, limit 1 CPU / 1 Gi | Theo ngân sách 1b: 40 + 10 = 50m mỗi pod |
+| `storage` | 3 Gi, `longhorn-db` | Đĩa master chỉ còn ~12 Gi trống và Longhorn giữ lại 25% (`storage-minimal-available-percentage`) → 5 Gi quá sát. DB OpenEMR ban đầu < 1 Gi; nới rộng tại chỗ được (`resizeInUseVolumes`) |
+| `affinity.antiAffinityEnabled` | `true` | **Mặc định `false`** → 2 pod có thể nằm cùng node, mất node đó là mất 2/3. `true` = mỗi pod 1 node |
+| `podDisruptionBudget.maxUnavailable` | `1` | `kubectl drain` một node chỉ được đuổi 1 pod MariaDB mỗi lần |
+| `myCnf` | `utf8mb4`, buffer pool 256M... | `utf8mb4_general_ci` là collation OpenEMR dùng (`MYSQL_COLLATION` trong `openemr.sh`). Buffer pool ~25% của limit 1 Gi |
+| `tls.required` | `false` (mặc định) | Operator vẫn cấp chứng chỉ, nhưng cho phép kết nối không mã hoá. Bắt buộc TLS ở phase DevSecOps |
+| `metrics.enabled` | `false` (mặc định) | Bật ở phase Monitoring |
+
+Xem kỹ hơn bằng tài liệu ngay trên cluster: `kubectl explain mariadb.spec.replication --recursive | less`.
+
+### 3. Xem trước, cho webhook kiểm tra
+
+```bash
+cd ~/hospital-platform/database
+helm template mariadb mariadb-operator/mariadb-cluster --version 26.10.2 -n mariadb -f cluster-values.yaml
+helm template mariadb mariadb-operator/mariadb-cluster --version 26.10.2 -n mariadb -f cluster-values.yaml \
+  | kubectl apply --dry-run=server -f -          # mariadb.k8s.mariadb.com/mariadb created (server dry run)
+```
+- `helm template`: in YAML Helm sẽ gửi, không cài gì. Thấy đúng 1 object `kind: MariaDB` với `galera: enabled: false`.
+- `kubectl apply --dry-run=server -f -`: gửi lên API server để **kiểm tra như thật** (schema CRD + webhook của operator)
+  nhưng **không lưu**. `-f -` = đọc YAML từ ống dẫn `|`. Cách này bắt được lỗi Galera ở trên trước khi cài.
+
+### 4. Cài và theo dõi
+
+```bash
+helm install mariadb mariadb-operator/mariadb-cluster --version 26.10.2 -n mariadb -f cluster-values.yaml
+```
+Terminal thứ 2:
+```bash
+watch -n 2 'kubectl get mariadb -n mariadb; kubectl get pods,pvc -n mariadb -o wide'
+```
+Sẽ thấy (2-4 phút, lâu nhất là tải image lần đầu):
+1. PVC `storage-mariadb-0..2` được tạo (`Pending` → `Bound`), Longhorn tạo volume.
+2. Pod `mariadb-0..2`: `Init` (init container chuẩn bị cấu hình) → `Running` với **READY `2/2`** (container `mariadb` + `agent`).
+3. `kubectl get mariadb`: `READY True`, `STATUS Running`, `PRIMARY mariadb-0`.
+
+Nếu kẹt:
+```bash
+kubectl -n mariadb describe mariadb mariadb | tail -20      # Events: operator đang làm gì / lỗi gì
+kubectl -n mariadb logs mariadb-0 -c mariadb --tail=30      # log của MariaDB
+kubectl -n mariadb logs mariadb-0 -c agent --tail=30        # log của agent (probe, lệnh từ operator)
+kubectl -n mariadb-system logs deploy/mariadb-operator --tail=30 | grep -i mariadb/mariadb
+kubectl get events -n mariadb --sort-by=.lastTimestamp | tail -20
+```
+Pod `Pending` với lý do `didn't match pod anti-affinity` / `Insufficient cpu` → kiểm tra node còn chỗ (bước 3 của 1a).
+
+### 5. Kiểm tra
+
+**Object, pod, ổ đĩa, Service:**
+```bash
+kubectl get mariadb -n mariadb                                   # PRIMARY mariadb-0
+kubectl -n mariadb get pods -o wide                              # 3 pod, 3 node khác nhau (có cả rke2-master)
+kubectl -n mariadb get sts,pvc,svc,pdb
+kubectl -n mariadb get endpointslices                            # mỗi Service đang trỏ vào IP pod nào
+```
+- `mariadb-primary` phải trỏ vào **1 IP** (của `mariadb-0`), `mariadb-secondary` vào **2 IP** (2 replica), `mariadb`
+  vào cả 3, `mariadb-internal` là headless service (cấp DNS riêng cho từng pod như mục 9 tuần 2).
+- `endpointslices`: danh sách IP thật sau mỗi Service (thay cho `endpoints`, đã cũ).
+
+**Trạng thái replication do operator ghi lại:**
+```bash
+kubectl get mariadb mariadb -n mariadb -o jsonpath='{.status.replication}' | jq
+```
+- `roles`: `mariadb-0: Primary`, 2 pod còn lại `Replica`.
+- Mỗi replica: `slaveIORunning: true` (luồng nhận binlog), `slaveSQLRunning: true` (luồng áp dụng), `secondsBehindMaster: 0`,
+  `gtidCurrentPos` bằng nhau.
+- `jq`: công cụ đọc JSON, ở đây chỉ dùng để in cho dễ nhìn.
+
+**Hỏi thẳng MariaDB.** Tạo hàm ngắn để chạy SQL trong 1 pod bằng root, mật khẩu lấy từ biến môi trường **bên trong**
+container (operator gắn Secret vào biến `MARIADB_ROOT_PASSWORD`), không hiện ra màn hình:
+```bash
+q() { kubectl -n mariadb exec "$1" -c mariadb -- sh -c 'mariadb -uroot -p"$MARIADB_ROOT_PASSWORD" -t -e "$0"' "$2"; }
+
+for p in mariadb-0 mariadb-1 mariadb-2; do q $p "SELECT @@hostname, @@server_id, @@read_only, @@gtid_current_pos"; done
+```
+- `q() { ...; }`: hàm shell, dùng `q <pod> "<SQL>"`. Chỉ tồn tại trong terminal hiện tại.
+- `sh -c '<lệnh>' "$2"`: chạy lệnh trong container; câu SQL truyền vào thành biến `$0` của `sh`. Dấu nháy đơn giữ nguyên
+  `$MARIADB_ROOT_PASSWORD` để nó được đọc **trong container**, không phải trên bastion.
+- `-t`: in kết quả dạng bảng. `@@tên`: đọc biến hệ thống của server.
+- Kết quả đúng: `mariadb-0` có `read_only = 0`; `mariadb-1`, `mariadb-2` có `read_only = 1`; `server_id` khác nhau;
+  `gtid_current_pos` giống nhau.
+
+**Semi-sync trên primary, luồng chép trên replica:**
+```bash
+q mariadb-0 "SHOW STATUS LIKE 'Rpl_semi_sync_master_%'" | grep -E 'status|clients'   # status ON, clients 2
+q mariadb-1 "SHOW REPLICA STATUS\G" | grep -E 'Master_Host|_Running:|Using_Gtid|Seconds_Behind'
+```
+- `Rpl_semi_sync_master_clients = 2`: cả 2 replica đang gửi ACK. `status = ON`: đang chạy semi-sync (OFF = đã tạm về bất
+  đồng bộ vì quá 10 s không có ACK).
+- `\G`: in dọc, mỗi cột 1 dòng (bảng quá rộng). `Master_Host` là tên DNS của `mariadb-0`; 2 dòng `..._Running: Yes`;
+  `Using_Gtid: Current_Pos`.
+
+**Ghi trên primary, đọc trên replica:**
+```bash
+q mariadb-0 "CREATE DATABASE lab; CREATE TABLE lab.t (id INT PRIMARY KEY, note VARCHAR(50)); INSERT INTO lab.t VALUES (1, 'ghi tren primary')"
+for p in mariadb-1 mariadb-2; do q $p "SELECT @@hostname, t.* FROM lab.t t"; done   # cả 2 replica đều thấy dòng 1
+q mariadb-0 "DROP DATABASE lab"
+q mariadb-2 "SHOW DATABASES LIKE 'lab'"                          # rỗng: lệnh xoá cũng được chép
+```
+
+> **Không ghi vào replica bằng root.** `read_only=1` chặn user thường (như user `openemr` sau này), nhưng **root có quyền
+> `READ ONLY ADMIN` nên vẫn ghi được** (operator cần quyền này để cấu hình replica). Ghi tay vào replica tạo ra giao dịch
+> mà primary không có → `gtidStrictMode` làm luồng chép dừng lỗi, phải dựng lại replica. Vì vậy không thử "ghi vào replica"
+> bằng root.
+
+### 6. Tài nguyên thật
+
+```bash
+kubectl top pods -n mariadb --containers         # CPU/RAM từng container: mariadb, agent
+kubectl describe nodes | grep -E '^Name:|^  cpu  |^  memory  '   # master ~1965m (98%) như tính ở 1b
+```
+`--containers`: tách số đo theo container trong pod. Ghi lại số đo vào bảng 1b (cột "Dùng thật").
+
+### 7. Commit
+
+```bash
+cd ~/hospital-platform
+git add database/cluster-values.yaml docs/01-deploy.md
+git commit -m "Add MariaDB replication cluster"
+git push
+```
+
+**Gỡ (nếu cần làm lại từ đầu):** `helm uninstall mariadb -n mariadb` xoá object `MariaDB` → operator xoá StatefulSet,
+Service... Kiểm tra `kubectl -n mariadb get pvc`: PVC còn thì dữ liệu cũ còn, cài lại sẽ dùng lại; muốn trắng hẳn thì
+`kubectl -n mariadb delete pvc --all` (**mất dữ liệu**).

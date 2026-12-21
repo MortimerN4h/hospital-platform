@@ -1,0 +1,114 @@
+# MariaDB cluster for OpenEMR, chart mariadb-operator/mariadb-cluster 26.10.2 (step 1c).
+#   helm show values mariadb-operator/mariadb-cluster --version 26.10.2
+# The chart only renders ONE object "kind: MariaDB" from the "mariadb:" block below (spec copied as-is);
+# mariadb-operator then creates the StatefulSet, Services, PVCs, Secrets, replication...
+# Result: pods mariadb-0 (primary), mariadb-1, mariadb-2 (replicas), one per node.
+# Field reference: kubectl explain mariadb.spec  (or docs/api_reference.md of the operator)
+#
+# Why replication and not Galera: OpenEMR 8.6.0 has 45 tables without PRIMARY KEY (incl. patient_data),
+# which Galera cannot replicate (openemr/openemr#15245). The official OpenEMR Kubernetes stack
+# (openemr-devops) uses this operator with semi-sync replication; this file follows it, with 3 pods instead of 2.
+
+fullnameOverride: mariadb      # object, pods, services named "mariadb..." (default: "<release>-mariadb-cluster")
+
+mariadb:
+  image: mariadb:11.8.10       # LTS; same version the official OpenEMR Kubernetes stack runs (operator default: mariadb:12.3.3)
+  imagePullPolicy: IfNotPresent   # default
+
+  # Root password: Secret created by hand in step 1c (openssl rand), never in Git.
+  # OpenEMR's installer needs root once to create its database + user (step 1d).
+  rootPasswordSecretKeyRef:
+    name: mariadb-root
+    key: password
+    generate: false            # chart default is true (operator would create a random one); we bring our own
+
+  replicas: 3                  # 1 primary + 2 replicas (default 1 = single server, no HA)
+  port: 3306                   # default
+
+  # The CHART default turns Galera on (values.yaml: galera.enabled: true) and Helm MERGES our values into it.
+  # Without this line the webhook rejects the object: "only enable one HA method at a time".
+  galera:
+    enabled: false
+
+  replication:
+    enabled: true              # default false (single server)
+    primary:
+      podIndex: 0              # default: mariadb-0 starts as primary. Changing it = manual switchover (step 1e)
+      autoFailover: true       # default: primary Pod down → operator promotes the most up-to-date ready replica
+      autoFailoverDelay: 0s    # default: fail over immediately
+    replica:
+      # replPasswordSecretKeyRef: not set → operator generates a random password for the replication user (default)
+      gtid: CurrentPos         # default: replicas follow the primary by GTID (global transaction id), not by binlog file+offset
+      connectionRetrySeconds: 10   # default: replica retries the primary every 10 s
+      maxLagSeconds: 0         # default: a replica that lags at all is NOT ready (gets no reads, cannot be promoted)
+      syncTimeout: 10s         # default: max wait for replicas to catch up during switchover/failover
+    gtidStrictMode: true       # default: refuse out-of-order transactions
+    semiSyncEnabled: true      # default: a commit returns only after >= 1 replica has received it
+    semiSyncWaitPoint: AfterSync   # default AfterCommit. AfterSync = replica ACK BEFORE the commit is visible → failover loses no committed transaction (same as official OpenEMR stack)
+    semiSyncAckTimeout: 10s    # default: no ACK within 10 s → primary falls back to async (keeps accepting writes)
+    semiSyncBootAsReplica: false   # default
+    syncBinlog: 1              # default: flush the binlog to disk on every commit
+    standaloneProbes: false    # default: probes are answered by the agent and check replication too
+    # Sidecar "agent" in every pod: answers probes, talks to the operator. No default resources → set small ones.
+    agent:
+      resources:
+        requests:
+          cpu: 10m
+          memory: 64Mi
+        limits:
+          memory: 128Mi
+
+  storage:
+    size: 3Gi                  # OpenEMR schema + demo data is well under 1Gi. Master disk has ~12Gi free and Longhorn keeps 25% reserved; grow later in place
+    storageClassName: longhorn-db  # 1 Longhorn replica: MariaDB replication already keeps 3 copies (default: cluster default class "longhorn", 3 replicas)
+    resizeInUseVolumes: true   # default: growing "size" later expands the PVCs in place
+    waitForVolumeResize: true  # default
+
+  # Container "mariadb". Request sized from measured usage (step 1b): 40m + agent 10m = 50m per pod.
+  resources:
+    requests:
+      cpu: 40m
+      memory: 512Mi
+    limits:
+      cpu: "1"
+      memory: 1Gi
+
+  # Server config (operator adds its own replication settings: server_id, log_bin, gtid... in a separate file).
+  myCnf: |
+    [mariadb]
+    bind-address=*
+    default_storage_engine=InnoDB
+    binlog_format=row
+    innodb_autoinc_lock_mode=2
+    # ~25% of the 1Gi limit (server default 128M); leaves room for connections + sort buffers
+    innodb_buffer_pool_size=256M
+    # server default 16M; 256M as in the operator examples
+    max_allowed_packet=256M
+    # OpenEMR: utf8mb4, collation utf8mb4_general_ci (MYSQL_COLLATION default in openemr.sh)
+    character-set-server=utf8mb4
+    collation-server=utf8mb4_general_ci
+    # server default 151; OpenEMR uses one connection per web request
+    max_connections=151
+
+  affinity:
+    antiAffinityEnabled: true  # default false! true = every pod on a different node (required). 3 pods + 3 nodes = one per node
+
+  podDisruptionBudget:
+    maxUnavailable: 1          # default: no PDB. `kubectl drain` may evict only 1 MariaDB pod at a time
+
+  updateStrategy:
+    type: ReplicasFirstPrimaryLast  # default: update replicas one by one, switchover, then the old primary (like CNPG)
+
+  tls:
+    enabled: true              # default: operator issues server certificates (cert-controller, no cert-manager)
+    required: false            # default: plain connections still allowed. Enforce in the DevSecOps phase
+
+  metrics:
+    enabled: false             # default. Turned on in the Monitoring phase (mysqld-exporter)
+
+  service:
+    type: ClusterIP            # default. "mariadb": all 3 pods
+  primaryService:
+    type: ClusterIP            # default. "mariadb-primary": only the primary → OpenEMR connects here
+  secondaryService:
+    type: ClusterIP            # default. "mariadb-secondary": only replicas (read-only)
