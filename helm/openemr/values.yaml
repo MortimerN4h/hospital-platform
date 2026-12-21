@@ -1,0 +1,67 @@
+# Default values of our OpenEMR chart. Templates read them as {{ .Values.<key> }}.
+# Override at install time with -f my-values.yaml or --set key=value; print the final result with:
+#   helm get values openemr -n openemr --all
+
+replicaCount: 1               # 1 pod: the sites volume is ReadWriteOnce (several pods need RWX + SWARM_MODE, not done)
+
+image:
+  repository: openemr/openemr # official image (built from github.com/openemr/openemr, folder docker/release)
+  tag: "8.6.0"                # pinned release; "latest" would move to a new version on every pull
+  pullPolicy: IfNotPresent    # default for a pinned tag: pull only if the node does not have it yet
+
+# Connection to MariaDB. The image reads these MYSQL_* variables (openemr.sh). Written ONCE into
+# sites/default/sqlconf.php at install time; changing them later does NOT change the installed config.
+database:
+  host: mariadb-primary.mariadb.svc.cluster.local  # Service the operator points at the current primary (1c)
+  port: 3306                  # image default
+  name: openemr               # image default; the installer creates this database
+  user: openemr               # image default; the installer creates this user as 'openemr'@'%'
+  # collation: not set. MYSQL_COLLATION exists in openemr.sh but is never passed to the installer, which always
+  # uses utf8mb4_general_ci (auto_configure.php) = collation-server in database/cluster-values.yaml.
+  rootUser: root              # image default; the installer needs it to CREATE DATABASE / CREATE USER
+  rootSecret: openemr-db-root # copy of Secret mariadb-root (namespace mariadb) in namespace openemr, key: password
+
+# Secret created by hand in step 1d (namespace openemr):
+#   db-password    -> password of DB user "openemr" (MYSQL_PASS, image default "openemr")
+#   admin-password -> password of web user "admin"  (OE_PASS,    image default "pass")
+credentialsSecret: openemr-credentials
+adminUser: admin              # OE_USER, image default
+
+persistence:
+  size: 2Gi                   # sites/: sqlconf.php (DB config + "installed" flag), uploaded documents, certificates
+  storageClass: longhorn      # 3 Longhorn replicas: the ONLY copy of these files (not longhorn-db)
+  accessMode: ReadWriteOnce   # one node at a time -> Deployment strategy Recreate
+
+service:
+  type: ClusterIP             # default: reachable only inside the cluster (we use kubectl port-forward)
+  port: 80                    # Apache HTTP; 443 (self-signed HTTPS) is not exposed
+
+resources:
+  requests:
+    cpu: 250m                 # reservation the scheduler counts (1a/1b budget)
+    memory: 512Mi
+  limits:
+    cpu: "1"                  # throttled above 1 CPU, not killed (the first install is CPU-heavy)
+    memory: 1Gi               # killed (OOMKilled) above 1 GiB; same limit as the official K8s manifest
+
+# Apache only starts AFTER openemr.sh finished (first start = full install), so the probes see nothing before that.
+probes:
+  startup:                    # 120 x 10 s = 20 min, same window as the official K8s manifest
+    periodSeconds: 10
+    failureThreshold: 120
+  readiness:                  # /meta/health/readyz, must report "database":true (see deployment.yaml)
+    periodSeconds: 10
+    failureThreshold: 3
+  liveness:                   # /meta/health/livez: PHP answers (no DB) -> a DB failover does not restart the pod
+    periodSeconds: 20
+    failureThreshold: 3
+
+# Seconds before a stopped request is cut: Kubernetes removes the pod from the Service endpoints asynchronously,
+# so Apache keeps serving this long after deletion starts (Fineract web pod lost 1 request without it, 14e).
+preStopSleepSeconds: 10
+
+# Seconds a pod stays assigned to a node that stopped answering before it is evicted (300 = Kubernetes default).
+nodeDownTolerationSeconds: 300
+
+# Keep OpenEMR off the control-plane node: its CPU requests are full (1b) and it holds the only etcd.
+avoidControlPlane: true

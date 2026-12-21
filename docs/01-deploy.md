@@ -160,7 +160,8 @@ Trả lời 6 câu hỏi:
 Hệ quả quan trọng cho K8s:
 - **`sqlconf.php` nằm trong PVC `sites`** → mất PVC mà DB còn = app tưởng chưa cài, cài lại đè lên DB cũ. Đây là
   lý do PVC `sites` dùng Longhorn 3 bản sao.
-- `readyz` trả lỗi trong lúc cài → **startup probe phải chờ đủ lâu** (~15 phút) để K8s không giết pod giữa chừng.
+- Apache chỉ bật **sau khi** cài xong (lệnh cuối của `openemr.sh`), nên trong lúc cài mọi probe HTTP đều thất bại →
+  **startup probe phải chờ đủ lâu** (chọn 20 phút ở 1d) để K8s không giết pod giữa chừng.
 - Root DB chỉ cần cho lần cài đầu, nhưng image luôn đọc `MYSQL_ROOT_PASS`. Siết lại ở phase DevSecOps.
 
 ### 5. Chọn version
@@ -555,3 +556,232 @@ git push
 **Gỡ (nếu cần làm lại từ đầu):** `helm uninstall mariadb -n mariadb` xoá object `MariaDB` → operator xoá StatefulSet,
 Service... Kiểm tra `kubectl -n mariadb get pvc`: PVC còn thì dữ liệu cũ còn, cài lại sẽ dùng lại; muốn trắng hẳn thì
 `kubectl -n mariadb delete pvc --all` (**mất dữ liệu**).
+
+---
+
+## 1d. Helm chart OpenEMR, cài, dùng thử
+
+Chart tự viết ở `helm/openemr/`, cùng khuôn với chart Odoo/Fineract ở repo trước: 1 Deployment + 1 PVC + 1 Service.
+
+### Đọc kỹ image trước khi viết chart (3 cái bẫy)
+
+Đọc `docker/release/openemr.sh`, `Dockerfile`, `meta/health/index.php` ở tag `v8_6_0` (cùng cách `curl raw...` ở 1a)
+thấy 3 chỗ mà nếu chỉ copy compose sang K8s sẽ hỏng:
+
+| Bẫy | Chi tiết | Chart xử lý |
+|---|---|---|
+| **PVC mới là thư mục rỗng** | Docker tự chép file có sẵn trong image vào *named volume* rỗng; **Kubernetes thì không**. Gắn PVC rỗng vào `sites/` sẽ che mất `sites/default/sqlconf.php` → cài lỗi. Image có sẵn 1 bản sạch ở `/swarm-pieces/sites`, nhưng `openemr.sh` chỉ chép lại khi bật `SWARM_MODE` | Init container `sites-init` chép `/swarm-pieces/sites` vào PVC **1 lần** (khi chưa có `sites/default`) |
+| **`readyz` luôn trả HTTP 200** | Kể cả DB chết, trang vẫn trả 200 với nội dung `{"checks":{"database":false}}` → probe `httpGet` lúc nào cũng "khỏe" | Readiness là probe `exec`: `curl` lấy JSON rồi `grep` tìm `"status":"ready"` và `"database":true` |
+| **`MYSQL_COLLATION` không có tác dụng** | Biến được khai báo trong `openemr.sh` nhưng không truyền vào installer; installer luôn dùng `utf8mb4_general_ci` | Không đặt biến này. Bảng mã đã khớp với `collation-server` ở 1c |
+
+Ngoài ra kiểm tra thêm (đã thử thật từ pod `mariadb-1`):
+- `root@'%'` (root đăng nhập từ pod khác qua mạng) **có sẵn**, do operator tạo → installer dùng được.
+- Kết nối tới `mariadb-primary` đi bằng **TLS 1.3**: client MariaDB 11.x mặc định kiểm tra chứng chỉ server mà vẫn kết
+  nối được với chứng chỉ do operator cấp → không cần cấu hình TLS phía OpenEMR.
+- Một số lệnh của script dùng `mariadb --skip-ssl` → **phải giữ `tls.required: false`** ở `cluster-values.yaml` (1c).
+  Muốn bắt buộc TLS thì để phase DevSecOps làm (cần thêm biến `FORCE_DATABASE_SSL_CONNECT` + chứng chỉ).
+
+### Vì sao không dùng thẳng manifest K8s chính thức
+
+Repo `openemr-devops` có thư mục `kubernetes/` (đã xem ở 1c). Bản đó làm cho môi trường lớn:
+
+| | Bản chính thức | Bản của ta |
+|---|---|---|
+| Số pod OpenEMR | 3, `SWARM_MODE=yes` (bầu 1 pod "leader" lo việc cài, các pod khác chờ) | 1, `SWARM_MODE=no` |
+| Volume `sites` | NFS, **RWX** (nhiều node cùng ghi) | Longhorn, **RWO** + strategy `Recreate` |
+| Session đăng nhập | Redis Sentinel 3 pod | File trong container (pod khởi động lại = phải đăng nhập lại) |
+| Kết nối DB/Redis | mTLS, chứng chỉ do cert-manager + trust-manager cấp | TLS mặc định của operator, không chứng chỉ client |
+| Giữ lại | `preStop: sleep 10`, startup probe 20 phút, `automountServiceAccountToken: false`, limit 1 CPU / 1 GB | Lấy cả 4 ý này |
+
+Nhiều pod chỉ thật sự HA khi có cả RWX lẫn Redis → để sau, ghi ở bảng quyết định ("Nhiều pod").
+
+### Pod khởi động thế nào
+
+```mermaid
+flowchart TD
+  A["Pod được xếp lên 1 worker<br/>Longhorn gắn PVC openemr-sites"] --> I{"init container sites-init:<br/>có sites/default chưa?"}
+  I -->|"chưa (PVC mới)"| C["rsync /swarm-pieces/sites → PVC"] --> S
+  I -->|"có rồi"| S["container openemr chạy openemr.sh"]
+  S --> Q{"sqlconf.php: $config = 1?"}
+  Q -->|"0 (lần đầu)"| INST["auto_configure.php bằng root:<br/>tạo DB openemr, user openemr@'%',<br/>~300 bảng, user web admin<br/>(5-15 phút)"] --> W["ghi $config = 1 vào sqlconf.php"] --> AP
+  Q -->|"1"| AP["bật Apache :80<br/>(vài giây)"]
+  AP --> P["startup probe /livez qua<br/>→ readiness (readyz + database:true)<br/>→ 1/1 READY, Service có endpoint"]
+```
+
+### 1. Namespace + Secret
+
+```bash
+kubectl create namespace openemr
+
+# Bản sao mật khẩu root MariaDB (Secret chỉ đọc được trong namespace của nó)
+kubectl -n openemr create secret generic openemr-db-root \
+  --from-literal=password="$(kubectl -n mariadb get secret mariadb-root -o jsonpath='{.data.password}' | base64 -d)"
+
+# Mật khẩu user DB "openemr" + mật khẩu tài khoản web "admin"
+kubectl -n openemr create secret generic openemr-credentials \
+  --from-literal=db-password="$(openssl rand -hex 16)" \
+  --from-literal=admin-password="$(openssl rand -hex 16)"
+
+kubectl -n openemr get secrets          # 2 secret, cột DATA: 1 và 2
+```
+- Pod chỉ đọc được Secret **cùng namespace**, nên phải tạo bản sao `mariadb-root` trong `openemr` (giống `odoo-db` ở
+  repo trước). Bản sao **không tự cập nhật**: đổi mật khẩu root thì phải tạo lại.
+- `-o jsonpath='{.data.password}'`: chỉ lấy 1 trường của object. Giá trị trong `data` được mã hoá **base64** (không
+  phải mã hoá bảo mật, chỉ là cách viết) → `base64 -d` giải mã. Cả chuỗi nằm trong `$(...)` nên mật khẩu đi thẳng vào
+  lệnh tạo Secret, **không hiện ra màn hình**.
+- Mật khẩu dạng hex (chỉ 0-9a-f) là **bắt buộc**: script ghép các mật khẩu thành 1 chuỗi cách nhau bằng dấu cách rồi
+  tách lại → mật khẩu có dấu cách hoặc ký tự lạ sẽ hỏng.
+
+### 2. Các file của chart
+
+```
+helm/openemr/
+├── Chart.yaml              # tên, version chart 0.1.0, appVersion 8.6.0
+├── values.yaml             # mọi giá trị chỉnh được, có chú thích
+└── templates/
+    ├── _helpers.tpl        # tên + label dùng chung
+    ├── pvc.yaml            # PVC openemr-sites 2Gi longhorn, giữ lại khi helm uninstall
+    ├── service.yaml        # Service openemr :80 (ClusterIP)
+    ├── deployment.yaml     # pod: init sites-init + container openemr
+    └── NOTES.txt           # hướng dẫn in ra sau helm install
+```
+
+Những điểm chính trong `deployment.yaml` / `values.yaml`:
+
+| Phần | Giá trị | Vì sao |
+|---|---|---|
+| `strategy` | `Recreate` | PVC RWO: pod cũ phải dừng, nhả volume rồi pod mới mới gắn được (như Odoo) |
+| `affinity` | không lên node có label `control-plane` | Master đã 98% CPU request |
+| `tolerations` | `not-ready` / `unreachable` 300 s | Giá trị mặc định của K8s, viết rõ ra để test 1e có thể chỉnh |
+| `env` | `MYSQL_HOST=mariadb-primary.mariadb.svc.cluster.local`, `MYSQL_USER/DATABASE=openemr`, `MYSQL_ROOT_USER=root`, mật khẩu lấy từ Secret | Tên DNS đầy đủ vì Service ở namespace khác. `mariadb-primary` luôn trỏ vào primary hiện tại → failover không cần sửa gì |
+| `MANUAL_SETUP` / `SWARM_MODE` | `no` / `no` | Đều là mặc định, viết ra cho rõ: tự cài, 1 pod |
+| `startupProbe` | `GET /meta/health/livez`, 120 × 10 s = 20 phút | Apache chỉ bật sau khi cài xong |
+| `readinessProbe` | exec `curl readyz` + `grep` | Xem bẫy số 2. Lỗi → pod bị rút khỏi Service, **không** bị khởi động lại |
+| `livenessProbe` | `GET /livez` mỗi 20 s | Không hỏi DB → lúc đổi primary MariaDB, pod không bị giết oan |
+| `preStop` | `sleep 10` | Khi xoá pod, Service rút endpoint không ngay lập tức; Apache phục vụ thêm 10 s (bài học 14e của Fineract) |
+| `resources` | 250m / 512Mi, limit 1 CPU / 1Gi | Ngân sách 1a |
+| Chạy bằng root | không đặt `runAsNonRoot` | `openemr.sh` cần root (sửa `/etc/php*`, sinh key TLS, `chmod` trong `sites`) rồi **tự hạ quyền** xuống user `apache` (uid 1000) cho installer và Apache |
+
+### 3. Xem trước, kiểm tra
+
+```bash
+cd ~/hospital-platform
+helm lint helm/openemr
+helm template openemr helm/openemr -n openemr | less
+helm template openemr helm/openemr -n openemr | kubectl apply --dry-run=server -f -
+```
+- `helm lint`: kiểm tra cú pháp chart. Một dòng `[INFO] icon is recommended` là bình thường.
+- `helm template`: in ra YAML cuối cùng (sau khi điền values) mà không cài. Xem phần `deployment` có đủ `env`, probe.
+- `--dry-run=server`: gửi lên API server kiểm tra nhưng không tạo gì → 3 dòng `... created (server dry run)`.
+
+### 4. Cài và theo dõi lần cài đầu
+
+```bash
+helm install openemr helm/openemr -n openemr
+watch -n 5 kubectl -n openemr get pods,pvc -o wide
+```
+Thứ tự sẽ thấy: PVC `Bound` → pod `Init:0/1` (kéo image ~600 MB dạng nén, lần đầu mất 1-2 phút) → `PodInitializing` →
+`Running 0/1` (đang cài, lâu nhất) → `Running 1/1`. Bấm `Ctrl+C` để thoát `watch`.
+
+Ở terminal khác, xem log:
+```bash
+kubectl -n openemr logs deploy/openemr -c sites-init          # "empty sites volume: copying ..." + danh sách file
+kubectl -n openemr logs deploy/openemr -c openemr -f           # log cài đặt, -f = đi theo log mới
+```
+- `-c <tên>`: chọn container trong pod (pod này có 2: `sites-init` và `openemr`).
+- Các dòng mốc trong log: `Running quick setup!` → `Running OpenEMR auto configuration...` →
+  `[TIMING] Auto-configuration took ...s` → `Setup Complete!` → `Starting Apache!`. **Ghi lại số giây
+  Auto-configuration** để so sánh (semi-sync + `sync_binlog=1` làm mỗi lần ghi chậm hơn 1 chút so với DB đơn).
+
+Nếu kẹt:
+
+| Hiện tượng | Xem | Thường do |
+|---|---|---|
+| `Pending` | `kubectl -n openemr describe pod -l app.kubernetes.io/name=openemr` → `Events` | Thiếu CPU request trên worker (Odoo/Fineract đang bật?) |
+| `Init:CreateContainerConfigError` | như trên | Thiếu Secret hoặc sai tên key |
+| Log lặp `Couldn't set up` | log container `openemr` | Sai mật khẩu root (Secret `openemr-db-root`), hoặc MariaDB không `Ready` |
+| `Running 0/1` mãi sau khi đã có `Starting Apache!` | `kubectl -n openemr exec deploy/openemr -c openemr -- curl -s http://127.0.0.1/meta/health/readyz` | Xem trường nào `false` |
+
+### 5. Kiểm tra
+
+**Phía Kubernetes:**
+```bash
+kubectl -n openemr get deploy,pod,svc,endpointslices,pvc -o wide
+kubectl -n openemr exec deploy/openemr -c openemr -- curl -s http://127.0.0.1/meta/health/readyz; echo
+kubectl -n openemr exec deploy/openemr -c openemr -- grep -E '^.(host|port|login|dbase|config)[[:space:]=]' sites/default/sqlconf.php
+```
+- `readyz` trả dạng `{"status":"ready","checks":{"installed":true,"database":true,...}}`.
+- `grep` chỉ in các dòng `$host`, `$port`, `$login`, `$dbase`, `$config` của `sqlconf.php`, **cố ý bỏ dòng `$pass`**.
+  Phải thấy host `mariadb-primary...` và `$config = 1`. (`.` trong regex khớp ký tự `$`; `[[:space:]=]` để không khớp
+  nhầm tên biến dài hơn.)
+
+**Phía MariaDB** (hàm `q` của 1c, định nghĩa lại nếu đã mở terminal mới):
+```bash
+q() { kubectl -n mariadb exec "$1" -c mariadb -- sh -c 'mariadb -uroot -p"$MARIADB_ROOT_PASSWORD" -t -e "$0"' "$2"; }
+
+q mariadb-0 "SELECT user, host FROM mysql.user WHERE user = 'openemr'"          # openemr | %
+# Số bảng trên CẢ 3 pod phải bằng nhau: việc cài đặt đã được chép sang 2 replica
+for p in mariadb-0 mariadb-1 mariadb-2; do
+  q $p "SELECT @@hostname, COUNT(*) AS tables FROM information_schema.tables WHERE table_schema = 'openemr'"
+done
+# Số bảng KHÔNG có primary key: lý do OpenEMR chưa chạy được trên Galera (1c)
+q mariadb-0 "SELECT COUNT(*) AS no_pk FROM information_schema.tables t
+  WHERE t.table_schema = 'openemr' AND t.table_type = 'BASE TABLE' AND NOT EXISTS (
+    SELECT 1 FROM information_schema.table_constraints c
+    WHERE c.table_schema = t.table_schema AND c.table_name = t.table_name AND c.constraint_type = 'PRIMARY KEY')"
+kubectl get mariadb mariadb -n mariadb -o jsonpath='{.status.replication}' | jq '.replicas[] | {gtidCurrentPos, secondsBehindMaster}'
+```
+- Nếu pod primary đã đổi (`kubectl get mariadb -n mariadb`, cột PRIMARY), thay `mariadb-0` bằng tên primary.
+- `NOT EXISTS (SELECT ...)`: lấy những bảng mà **không có** dòng nào kiểu `PRIMARY KEY` trong danh sách ràng buộc.
+  Replication dạng `row` vẫn chạy với các bảng này, chỉ là replica áp dụng thay đổi chậm hơn (phải quét cả bảng để tìm
+  dòng); với dữ liệu lab thì không đáng kể.
+
+### 6. Đăng nhập, tạo dữ liệu mẫu
+
+```bash
+kubectl -n openemr get secret openemr-credentials -o jsonpath='{.data.admin-password}' | base64 -d; echo
+kubectl -n openemr port-forward svc/openemr 18081:80
+```
+- Lệnh 1 **in mật khẩu admin ra màn hình** (cần để đăng nhập) → đừng dán vào chỗ khác. `; echo` để xuống dòng.
+- Mở `http://localhost:18081` (VS Code tự chuyển tiếp port từ bastion về máy, như Fineract ở cổng 18080). Đăng nhập
+  `admin` + mật khẩu trên. Trang đăng nhập có ô chọn ngôn ngữ giao diện.
+
+Thử 1 vòng nghiệp vụ:
+1. **Patient → New/Search**: tạo bệnh nhân (họ, tên, ngày sinh, giới tính) → **Create New Patient**.
+2. Trong hồ sơ bệnh nhân vừa tạo: thêm 1 **lịch hẹn** (Appointments → Add) hoặc vào **Calendar** đặt lịch cho hôm nay.
+3. (Tuỳ chọn) **Encounter** (lần khám): ghi lý do khám, rồi thêm vital signs (huyết áp, cân nặng).
+
+Đọc lại dữ liệu **từ 1 replica** (chứng minh dữ liệu web ghi ở primary đã sang replica):
+```bash
+q mariadb-2 "SELECT pid, fname, lname, DOB, sex FROM openemr.patient_data"
+q mariadb-2 "SELECT pc_eid, pc_pid, pc_title, pc_eventDate, pc_startTime FROM openemr.openemr_postcalendar_events ORDER BY pc_eid DESC LIMIT 3"
+```
+`patient_data` chính là 1 trong các bảng không có primary key ở trên.
+
+### 7. Tài nguyên thật
+
+```bash
+kubectl top pods -n openemr --containers
+kubectl top pods -n mariadb --containers
+kubectl describe nodes | grep -E '^Name:|^  cpu  |^  memory  '
+```
+Ghi lại mức dùng lúc rảnh và lúc đang thao tác trên web, so với request 250m / 512Mi.
+
+### 8. Commit
+
+```bash
+cd ~/hospital-platform
+git add helm/openemr docs/01-deploy.md
+git commit -m "Add OpenEMR Helm chart"
+git push
+```
+
+**Gỡ / cài lại từ đầu:** `helm uninstall openemr -n openemr` xoá Deployment + Service, **giữ PVC** (annotation `keep`).
+PVC `sites` và DB `openemr` là **1 cặp**: `sqlconf.php` trong PVC nói "đã cài" và trỏ vào DB. Muốn cài trắng thì
+phải xoá **cả hai**:
+```bash
+kubectl -n openemr delete pvc openemr-sites
+q mariadb-0 "DROP DATABASE openemr; DROP USER 'openemr'@'%'"     # mariadb-0 = primary hiện tại
+```
+Chỉ xoá PVC mà giữ DB → installer gặp DB/user `openemr` đã có sẵn, cài lỗi và log lặp `Couldn't set up`. Chỉ xoá DB mà
+giữ PVC → pod tưởng đã cài, Apache chạy nhưng không kết nối được DB → mãi `0/1`.

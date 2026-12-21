@@ -1,0 +1,146 @@
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: {{ include "openemr.fullname" . }}
+  labels:
+    {{- include "openemr.labels" . | nindent 4 }}
+spec:
+  replicas: {{ .Values.replicaCount }}
+  revisionHistoryLimit: 10              # default: old ReplicaSets kept for "kubectl rollout undo"
+  strategy:
+    type: Recreate          # default RollingUpdate starts the new pod BEFORE stopping the old one; with a
+                            # ReadWriteOnce volume the new pod may wait forever for a volume the old pod holds
+  selector:
+    matchLabels:
+      {{- include "openemr.selectorLabels" . | nindent 6 }}
+  template:
+    metadata:
+      labels:
+        {{- include "openemr.selectorLabels" . | nindent 8 }}
+    spec:
+      automountServiceAccountToken: false   # default true; OpenEMR never calls the Kubernetes API -> no token inside
+      # No runAsNonRoot: openemr.sh must start as root (writes /etc/php*, generates the TLS key, chmod/chown in sites)
+      # and drops to user "apache" (uid 1000) itself: su-exec for the installer, Apache workers for web requests.
+      terminationGracePeriodSeconds: 30     # default; must stay > preStopSleepSeconds
+      tolerations:                          # same keys Kubernetes adds by itself, but with OUR timeout
+        - key: node.kubernetes.io/not-ready
+          operator: Exists
+          effect: NoExecute
+          tolerationSeconds: {{ .Values.nodeDownTolerationSeconds }}
+        - key: node.kubernetes.io/unreachable
+          operator: Exists
+          effect: NoExecute
+          tolerationSeconds: {{ .Values.nodeDownTolerationSeconds }}
+      {{- if .Values.avoidControlPlane }}
+      affinity:
+        nodeAffinity:
+          requiredDuringSchedulingIgnoredDuringExecution:
+            nodeSelectorTerms:
+              - matchExpressions:
+                  - key: node-role.kubernetes.io/control-plane   # label RKE2 puts on the master
+                    operator: DoesNotExist                       # = only the workers
+      {{- end }}
+      initContainers:
+        # A new Longhorn volume is EMPTY (only lost+found). Docker copies the image's files into an empty named
+        # volume by itself, Kubernetes does not -> without this step sites/default/sqlconf.php would be missing and
+        # the install fails. The image keeps a pristine copy in /swarm-pieces/sites (same files, owner, modes);
+        # openemr.sh restores it only in SWARM_MODE, so we do the same copy here, once.
+        - name: sites-init
+          image: "{{ .Values.image.repository }}:{{ .Values.image.tag }}"
+          imagePullPolicy: {{ .Values.image.pullPolicy }}
+          command:
+            - sh
+            - -c
+            - |
+              if [ -d /mnt/sites/default ]; then
+                echo "sites volume already initialized, skipping"
+              else
+                echo "empty sites volume: copying /swarm-pieces/sites from the image"
+                rmdir /mnt/sites/lost+found 2>/dev/null || true
+                rsync --owner --group --perms --recursive --links /swarm-pieces/sites/ /mnt/sites/
+                ls -la /mnt/sites
+              fi
+          volumeMounts:
+            - name: sites
+              mountPath: /mnt/sites
+      containers:
+        - name: openemr
+          image: "{{ .Values.image.repository }}:{{ .Values.image.tag }}"
+          imagePullPolicy: {{ .Values.image.pullPolicy }}
+          # no command/args: the image runs ./openemr.sh -> install if sqlconf.php says $config = 0, then Apache
+          env:
+            - name: MYSQL_HOST
+              value: {{ .Values.database.host | quote }}
+            - name: MYSQL_PORT
+              value: {{ .Values.database.port | quote }}
+            - name: MYSQL_DATABASE
+              value: {{ .Values.database.name | quote }}
+            - name: MYSQL_USER
+              value: {{ .Values.database.user | quote }}
+            - name: MYSQL_PASS
+              valueFrom:
+                secretKeyRef:
+                  name: {{ .Values.credentialsSecret }}
+                  key: db-password
+            - name: MYSQL_ROOT_USER
+              value: {{ .Values.database.rootUser | quote }}
+            - name: MYSQL_ROOT_PASS
+              valueFrom:
+                secretKeyRef:
+                  name: {{ .Values.database.rootSecret }}
+                  key: password
+            - name: OE_USER
+              value: {{ .Values.adminUser | quote }}
+            - name: OE_PASS
+              valueFrom:
+                secretKeyRef:
+                  name: {{ .Values.credentialsSecret }}
+                  key: admin-password
+            - name: MANUAL_SETUP
+              value: "no"                  # default: install automatically on first start
+            - name: SWARM_MODE
+              value: "no"                  # default: single pod, no leader election through the sites volume
+          ports:
+            - name: http
+              containerPort: 80
+              protocol: TCP
+          startupProbe:                    # liveness/readiness wait until this succeeds once
+            httpGet:
+              path: /meta/health/livez
+              port: http
+            periodSeconds: {{ .Values.probes.startup.periodSeconds }}
+            failureThreshold: {{ .Values.probes.startup.failureThreshold }}
+          readinessProbe:
+            # readyz ALWAYS answers HTTP 200 (even when the DB is down: {"checks":{"database":false}}), so an
+            # httpGet probe would always pass. Read the JSON body instead.
+            exec:
+              command:
+                - sh
+                - -c
+                - >-
+                  r=$(curl -fsS --max-time 4 http://127.0.0.1/meta/health/readyz)
+                  && echo "$r" | grep -q '"status":"ready"'
+                  && echo "$r" | grep -q '"database":true'
+            periodSeconds: {{ .Values.probes.readiness.periodSeconds }}
+            failureThreshold: {{ .Values.probes.readiness.failureThreshold }}
+            timeoutSeconds: 5              # default 1 s is too short for PHP + a DB round trip
+          livenessProbe:
+            httpGet:
+              path: /meta/health/livez     # {"status":"alive"}: PHP runs, no DB query
+              port: http
+            periodSeconds: {{ .Values.probes.liveness.periodSeconds }}
+            failureThreshold: {{ .Values.probes.liveness.failureThreshold }}
+            timeoutSeconds: 5
+          lifecycle:
+            preStop:                       # runs before SIGTERM: keep serving while endpoints are being removed
+              exec:
+                command: ["sleep", "{{ .Values.preStopSleepSeconds }}"]
+          resources:
+            {{- toYaml .Values.resources | nindent 12 }}
+          volumeMounts:
+            - name: sites
+              mountPath: /var/www/localhost/htdocs/openemr/sites
+      volumes:
+        - name: sites
+          persistentVolumeClaim:
+            claimName: {{ include "openemr.fullname" . }}-sites

@@ -1,0 +1,17 @@
+# Volume for /var/www/localhost/htdocs/openemr/sites. A Deployment shares ONE claim (no volumeClaimTemplate).
+apiVersion: v1
+kind: PersistentVolumeClaim
+metadata:
+  name: {{ include "openemr.fullname" . }}-sites
+  labels:
+    {{- include "openemr.labels" . | nindent 4 }}
+  annotations:
+    helm.sh/resource-policy: keep   # "helm uninstall" leaves this PVC (sqlconf.php + documents); delete by hand
+spec:
+  accessModes:
+    - {{ .Values.persistence.accessMode }}
+  storageClassName: {{ .Values.persistence.storageClass }}
+  volumeMode: Filesystem            # default
+  resources:
+    requests:
+      storage: {{ .Values.persistence.size }}

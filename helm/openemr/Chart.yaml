@@ -1,0 +1,8 @@
+# Our own chart for OpenEMR, using the MariaDB replication cluster of step 1c. Same layout as the Odoo/Fineract
+# charts of the previous lab repo: Deployment + PVC + Service, values with comments.
+apiVersion: v2              # chart format of Helm 3 and 4
+name: openemr
+description: OpenEMR (electronic health records) on an existing MariaDB cluster managed by mariadb-operator
+type: application           # default
+version: 0.1.0              # version of the CHART (templates)
+appVersion: "8.6.0"         # version of OpenEMR inside; only a label, the real tag is in values.yaml
