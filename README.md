@@ -23,12 +23,15 @@ trên Kubernetes (RKE2), và các phase DevOps xoay quanh nó.
 hospital-platform/
 ├── README.md              # file này: tổng quan + lộ trình
 ├── docs/
-│   └── 01-deploy.md       # phase 1, từng bước (1a-1e)
+│   ├── 01-deploy.md       # phase 1, từng bước (1a-1e)
+│   └── 02-monitoring.md   # phase 2, monitoring (2a-2f)
 ├── database/              # mariadb-operator + cluster MariaDB (bước 1b, 1c)
 ├── helm/openemr/          # Helm chart tự viết cho OpenEMR (bước 1d)
-└── tests/watcher.yaml     # pod theo dõi khi test HA (bước 1e)
+├── tests/watcher.yaml     # pod theo dõi khi test HA (bước 1e)
+└── monitoring/            # phase 2: Prometheus + Grafana
+    └── rke2/              # file drop-in mở metrics control plane RKE2 (bước 2a)
 ```
-Các phase sau sẽ thêm `.github/workflows/`, `security/`, `monitoring/`, `logging/`.
+Các phase sau sẽ thêm `.github/workflows/`, `security/`, `logging/`.
 
 ## Môi trường
 

@@ -1,0 +1,16 @@
+# RKE2 drop-in config for the SERVER node (rke2-master) - step 2a.
+# Copied to /etc/rancher/rke2/config.yaml.d/50-metrics.yaml; RKE2 merges every file in that
+# directory on top of /etc/rancher/rke2/config.yaml (main file left untouched).
+# "key+:" APPENDS to a list already set elsewhere instead of replacing it.
+#
+# Why: RKE2 binds the control-plane metrics endpoints to 127.0.0.1, so Prometheus (a pod on a
+# worker) cannot reach them. 0.0.0.0 = listen on every interface of the node. Only the cluster
+# nodes can reach these ports (security group devops-rke2-sg: all traffic only between nodes).
+
+etcd-expose-metrics: true              # default false: etcd metrics on http://127.0.0.1:2381 only
+kube-controller-manager-arg+:
+  - bind-address=0.0.0.0               # RKE2 default 127.0.0.1; HTTPS :10257, needs a token with /metrics access
+kube-scheduler-arg+:
+  - bind-address=0.0.0.0               # RKE2 default 127.0.0.1; HTTPS :10259, same as above
+kube-proxy-arg+:
+  - metrics-bind-address=0.0.0.0:10249 # default 127.0.0.1:10249; plain HTTP

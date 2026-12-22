@@ -1,0 +1,6 @@
+# RKE2 drop-in config for the AGENT nodes (rke2-worker, rke2-worker-2) - step 2a.
+# Copied to /etc/rancher/rke2/config.yaml.d/50-metrics.yaml. Agents run no control plane,
+# only kube-proxy (and kubelet, whose metrics on :10250 are already reachable).
+
+kube-proxy-arg+:
+  - metrics-bind-address=0.0.0.0:10249 # default 127.0.0.1:10249; plain HTTP
