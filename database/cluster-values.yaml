@@ -42,11 +42,27 @@ mariadb:
       connectionRetrySeconds: 10   # default: replica retries the primary every 10 s
       maxLagSeconds: 0         # default: a replica that lags at all is NOT ready (gets no reads, cannot be promoted)
       syncTimeout: 10s         # default: max wait for replicas to catch up during switchover/failover
+      # Added in step 1e (recovery): how to build a replica's data. Without this the operator cannot rebuild a
+      # broken replica nor add one (scale out). It creates a PhysicalBackup from the template below (mariadb-backup
+      # copy of the datadir), restores it into the replica's PVC, then starts replication from the backup's GTID.
+      bootstrapFrom:
+        physicalBackupTemplateRef:
+          name: mariadb-pb-template    # = "<fullnameOverride>-<name>" of the physicalBackups entry at the end
+      recovery:
+        enabled: true          # default false: watch replicas and rebuild those reporting replication errors
+        # default 5m: error 1236 is rebuilt at once; any other error after this long.
+        # 30m: in step 1e (node down) replicas that only could not REACH the dead primary passed 5 min
+        # → the operator rebuilt a healthy replica in the middle of the outage. 30m leaves time to fail over.
+        errorDurationThreshold: 30m
     gtidStrictMode: true       # default: refuse out-of-order transactions
     semiSyncEnabled: true      # default: a commit returns only after >= 1 replica has received it
     semiSyncWaitPoint: AfterSync   # default AfterCommit. AfterSync = replica ACK BEFORE the commit is visible → failover loses no committed transaction (same as official OpenEMR stack)
     semiSyncAckTimeout: 10s    # default: no ACK within 10 s → primary falls back to async (keeps accepting writes)
-    semiSyncBootAsReplica: false   # default
+    # default false. Step 1e (failover test) showed why true: a restarted primary came back WRITABLE while the
+    # failover was still running and mariadb-primary still pointed at it → 28 confirmed writes landed on the old
+    # primary and were lost (split brain). true = every pod boots read_only, the operator makes only the real
+    # primary writable. Cost: if the operator itself is down, a restarted primary stays read-only.
+    semiSyncBootAsReplica: true
     syncBinlog: 1              # default: flush the binlog to disk on every commit
     standaloneProbes: false    # default: probes are answered by the agent and check replication too
     # Sidecar "agent" in every pod: answers probes, talks to the operator. No default resources → set small ones.
@@ -112,3 +128,24 @@ mariadb:
     type: ClusterIP            # default. "mariadb-primary": only the primary → OpenEMR connects here
   secondaryService:
     type: ClusterIP            # default. "mariadb-secondary": only replicas (read-only)
+
+# PhysicalBackup objects rendered by the chart (step 1e, recovery). Name in the cluster: "mariadb-<name>".
+# This one is only a TEMPLATE (schedule suspended): the operator copies it each time it must build a replica.
+# Real scheduled backups (with a copy outside the cluster) come in the Backup phase.
+physicalBackups:
+  - name: pb-template
+    waitForIt: false           # default true = only when the MariaDB object is Ready; a cluster with broken replicas never is
+    schedule:
+      suspend: true            # never run by itself, template only (as in the operator docs)
+    target: PreferReplica      # take the copy from a ready replica; none ready → from the primary (default: Replica only)
+    compression: gzip          # default none; datadir is ~300 MB, mostly compressible
+    podAffinity: true          # backup Job runs on the node of the pod it copies (mariadb-backup reads that pod's datadir)
+    timeout: 1h                # default 1h
+    storage:
+      persistentVolumeClaim:   # backup files kept on a Longhorn PVC (S3 comes in the Backup phase)
+        storageClassName: longhorn   # 3 Longhorn replicas: the backup must survive the loss of one node
+        accessModes:
+          - ReadWriteOnce
+        resources:
+          requests:
+            storage: 1Gi

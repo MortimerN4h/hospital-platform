@@ -1,0 +1,59 @@
+# Test pod for step 1e (docs/01-deploy.md). Two containers, one line every 2 seconds each:
+#   web: OpenEMR through its Service  -> kubectl -n openemr logs -f watcher -c web
+#   db : one INSERT through mariadb-primary (as user openemr) -> kubectl -n openemr logs -f watcher -c db
+# Needs table openemr.ha_probe (created in 1e step 0). Holds no data itself; delete after the tests:
+#   kubectl delete -f tests/watcher.yaml
+apiVersion: v1
+kind: Pod
+metadata:
+  name: watcher
+  namespace: openemr
+spec:
+  nodeName: rke2-master          # placed directly on the master (no scheduler): the master is never stopped in 1e
+  restartPolicy: Never           # a bare test pod: if it stops, it stays stopped
+  automountServiceAccountToken: false
+  containers:
+    - name: web
+      image: curlimages/curl:8.24.0
+      command:
+        - sh
+        - -c
+        - |
+          while true; do
+            # live: HTTP code of /livez (PHP answers, no DB). 000 = no Ready pod behind the Service / no answer
+            l=$(curl -s -o /dev/null -w "%{http_code}" -m 3 http://openemr/meta/health/livez)
+            # db: what readyz says about the database (readyz itself always answers HTTP 200)
+            r=$(curl -s -m 5 http://openemr/meta/health/readyz)
+            case "$r" in
+              *'"database":true'*)  d=ok ;;
+              *'"database":false'*) d=FAIL ;;
+              '')                   d=000 ;;
+              *)                    d=ERR ;;
+            esac
+            echo "$(date +%T) live=$l db=$d"
+            sleep 2
+          done
+    - name: db
+      image: mariadb:11.8.10       # same image as the cluster (already on the master: mariadb-1 runs there); only its client is used
+      command:
+        - bash
+        - -c
+        - |
+          while true; do
+            # User openemr has no READ ONLY ADMIN: if the Service ever pointed at a replica, read_only would refuse
+            # the write (safe), unlike root. "ok" is printed only after the server confirmed the COMMIT.
+            if out=$(timeout 5 mariadb -h mariadb-primary.mariadb.svc.cluster.local -u openemr --connect-timeout=2 \
+                       -N -B openemr -e "INSERT INTO ha_probe () VALUES (); SELECT LAST_INSERT_ID(), @@hostname" 2>&1); then
+              set -- $out
+              echo "$(date +%T) ok id=$1 host=$2"
+            else
+              echo "$(date +%T) ERR $(echo "$out" | head -1)"
+            fi
+            sleep 1
+          done
+      env:
+        - name: MYSQL_PWD            # password read by the mariadb client from the environment (not on the command line)
+          valueFrom:
+            secretKeyRef:
+              name: openemr-credentials
+              key: db-password

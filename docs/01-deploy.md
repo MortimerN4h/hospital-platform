@@ -693,6 +693,12 @@ kubectl -n openemr logs deploy/openemr -c openemr -f           # log cài đặt
   `[TIMING] Auto-configuration took ...s` → `Setup Complete!` → `Starting Apache!`. **Ghi lại số giây
   Auto-configuration** để so sánh (semi-sync + `sync_binlog=1` làm mỗi lần ghi chậm hơn 1 chút so với DB đơn).
 
+> **Kết quả thật (21/12):** `Auto-configuration took 34.0s`, cả script `36.0s` trước khi bật Apache → pod `1/1` chưa tới
+> 1 phút sau khi kéo xong image. Nhanh hơn nhiều so với "5-10 phút" trong tài liệu của OpenEMR (số đó tính cả kéo image
+> và máy yếu). Startup probe 20 phút vẫn giữ, phòng khi DB chậm. Sau khi cài: **298 bảng** trên cả 3 pod MariaDB (bằng nhau → việc
+> cài đã chép đủ sang 2 replica), **46 bảng không có primary key**. Lúc rảnh OpenEMR dùng
+> ~8m CPU / ~130 Mi RAM.
+
 Nếu kẹt:
 
 | Hiện tượng | Xem | Thường do |
@@ -785,3 +791,403 @@ q mariadb-0 "DROP DATABASE openemr; DROP USER 'openemr'@'%'"     # mariadb-0 = p
 ```
 Chỉ xoá PVC mà giữ DB → installer gặp DB/user `openemr` đã có sẵn, cài lỗi và log lặp `Couldn't set up`. Chỉ xoá DB mà
 giữ PVC → pod tưởng đã cài, Apache chạy nhưng không kết nối được DB → mãi `0/1`.
+
+---
+
+## 1e. Test HA: OpenEMR và MariaDB sống sót qua sự cố thế nào
+
+Bốn bài, đi từ nhẹ tới nặng. Mỗi bài ghi lại: **thời gian gián đoạn** của web và của việc ghi DB, **dữ liệu còn đủ
+không**, **pod OpenEMR có bị khởi động lại không**. Cuối mục có bảng so sánh với Odoo và Fineract (repo trước).
+
+| Bài | Làm gì | Câu hỏi muốn trả lời |
+|---|---|---|
+| 1 | Xoá pod OpenEMR | App 1 pod + volume RWO mất bao lâu để quay lại? Người dùng có bị đăng xuất không? |
+| 2 | **Switchover**: chủ động đổi primary MariaDB | Đổi primary có kế hoạch thì app có cảm thấy gì không? |
+| 3 | **Failover**: xoá pod primary MariaDB | Primary chết bất ngờ: operator chọn primary mới mất bao lâu, có mất giao dịch nào không? |
+| 4 | Tắt node đang chạy **cả** OpenEMR **lẫn** primary | Trường hợp xấu nhất: app và DB chính cùng chết một lúc |
+
+Mọi lệnh dưới đây viết **đầy đủ**, không dùng hàm hay biến tự định nghĩa: copy từng khối là chạy được, kể cả ở terminal
+mới mở. Chỗ nào phải thay tên pod/số thì có ghi chú ngay bên cạnh.
+
+### Đã sửa gì sau các lần chạy trước (tóm tắt)
+
+Hướng dẫn này là bản cuối, sau 21-22/12 chạy nhiều lần và gặp các lỗi sau. Cấu hình hiện tại đã sửa hết những gì sửa
+được:
+
+| Lỗi gặp | Vì sao | Đã sửa bằng |
+|---|---|---|
+| Bài 3: **mất 28 giao dịch** đã báo `ok` (split-brain) | `semiSyncBootAsReplica: false` (mặc định): primary cũ khởi động lại thì **ghi được**, trong khi Service `mariadb-primary` (chọn pod theo tên) vẫn trỏ vào nó vì failover chưa xong | `semiSyncBootAsReplica: true`: pod nào khởi động cũng ở `read_only`, chỉ operator cho primary thật ghi |
+| Replica hỏng sau split-brain, operator không tự sửa | Replication không có cách dựng lại replica khi chưa khai báo nguồn dữ liệu | `PhysicalBackup` mẫu + `bootstrapFrom` + `recovery`: operator tự chụp backup từ pod khoẻ rồi dựng lại replica lỗi |
+| Sau failover, 1 replica vẫn chép từ **primary cũ** (đứng yên mà vẫn báo `io/sql true`) → switchover sau đó treo, primary bị khoá ghi | Lỗi của operator 26.10.2 | Kiểm tra `Master_Host` của từng replica sau mỗi bài; sai thì `CHANGE MASTER` tay (mục *Lệnh kiểm tra*) |
+| Bài 4: failover bị chặn hoàn toàn | Webhook của operator chỉ 1 pod, nằm đúng node bị tắt; webhook có `failurePolicy: Fail` → API server từ chối mọi thay đổi object `MariaDB` | Operator và webhook mỗi loại 2 pod, anti-affinity bắt buộc khác node (`database/operator-values.yaml`) |
+| Bài 4: operator **thấy** primary chết (`currentPrimaryFailingSince`) nhưng **không tự failover** khi mất cả node | Chưa rõ: lỗi bị ghi ở mức log debug (ẩn). Xoá pod primary (bài 3) thì failover tự động chạy bình thường | **Failover tay** bằng `patch podIndex` (bài 4, bước 4). Production nên dùng MaxScale (proxy của MariaDB tự failover) |
+| Bài 4: giữa lúc mất node, operator **dựng lại 1 replica khoẻ** từ backup | Replica chỉ không nối được tới primary đã chết, nhưng lỗi kéo dài quá `errorDurationThreshold: 5m` → bị coi là hỏng | Nâng `errorDurationThreshold` lên `30m` (lỗi 1236 vẫn được dựng lại ngay) |
+
+Bài học chung: HA "tự động" cấu hình sai có thể **tệ hơn** không HA: không failover thì chỉ gián đoạn, failover sai thì
+**mất dữ liệu client tưởng đã lưu**. Watcher ghi + đếm `ok` là cách duy nhất phát hiện, vì nhìn `kubectl get` thì mọi
+thứ đều `Running`.
+
+### 0. Chuẩn bị
+
+**0.1. Áp cấu hình mới nhất** (chạy lại cũng không sao: không đổi gì thì Helm chỉ tăng số revision):
+```bash
+cd ~/hospital-platform
+helm upgrade mariadb-operator mariadb-operator/mariadb-operator --version 26.10.2 -n mariadb-system \
+  -f database/operator-values.yaml
+helm upgrade mariadb mariadb-operator/mariadb-cluster --version 26.10.2 -n mariadb \
+  -f database/cluster-values.yaml
+kubectl get mariadb -n mariadb -w            # chờ READY True, STATUS Running rồi Ctrl+C
+```
+Những gì cấu hình này bật (đọc chú thích trong 2 file values):
+
+| File | Khoá | Giá trị | Ý nghĩa |
+|---|---|---|---|
+| `cluster-values.yaml` | `replication.semiSyncBootAsReplica` | `true` | Pod khởi động lên ở `read_only`, không bao giờ 2 primary |
+| | `replication.replica.bootstrapFrom` | `physicalBackupTemplateRef: mariadb-pb-template` | Dựng replica mới/hỏng từ backup theo mẫu này |
+| | `replication.replica.recovery` | `enabled: true`, `errorDurationThreshold: 30m` | Tự dựng lại replica lỗi: lỗi 1236 → ngay; lỗi khác → sau 30 phút |
+| | `physicalBackups` (cuối file) | mẫu `pb-template`: `schedule.suspend: true`, `target: PreferReplica`, `waitForIt: false`, PVC `longhorn` 1Gi | Chart tạo object `PhysicalBackup` tên `mariadb-pb-template`, **chỉ là khuôn**, không tự chạy |
+| `operator-values.yaml` | `ha` | `enabled: true`, `replicas: 2` | 2 pod operator, chỉ 1 pod (**leader**) làm việc, pod kia giành quyền sau ~15 s nếu leader chết |
+| | `affinity` / `webhook.affinity` | `podAntiAffinity` bắt buộc theo `kubernetes.io/hostname` | 2 pod cùng loại không bao giờ cùng node |
+| | `webhook.ha` | `enabled: true`, `replicas: 2` | 2 pod webhook, không cần leader, Service chia request |
+| | `pdb` / `webhook.pdb` | `maxUnavailable: 1` | `kubectl drain` chỉ được đuổi 1 pod mỗi loại một lúc |
+| | `certController` | 1 pod | Chết thì chỉ việc gia hạn chứng chỉ (90 ngày) phải chờ |
+
+- `PhysicalBackup` = bản chụp vật lý (`mariadb-backup` chép nguyên thư mục dữ liệu). PVC backup dùng `longhorn`
+  (3 bản sao) để sống được khi mất 1 node. Đây **chưa phải backup thật** (cùng cluster); phase Backup đưa ra S3.
+- `waitForIt: false`: mặc định backup chỉ chạy khi object `MariaDB` Ready; lúc cần phục hồi thì cluster không Ready.
+- Vì sao operator 2 pod chứ không 3: anti-affinity bắt buộc + 3 pod = cần cả 3 node, mất 1 node thì pod thứ 3 `Pending`.
+
+**0.2. Operator và webhook nằm ở 2 node khác nhau:**
+```bash
+kubectl -n mariadb-system get pods -o wide
+kubectl -n mariadb-system get lease -o custom-columns=NAME:.metadata.name,HOLDER:.spec.holderIdentity
+```
+Đúng: 2 pod `mariadb-operator-...` ở 2 node khác nhau, 2 pod `mariadb-operator-webhook-...` ở 2 node khác nhau,
+1 pod `cert-controller`. `Lease` = object nhỏ dùng làm "ghế leader": `HOLDER` là tên pod operator đang làm việc.
+
+**0.3. Bảng ghi thử.** Watcher sẽ ghi 1 dòng mỗi giây vào bảng này. Xem pod nào là primary rồi tạo bảng trên pod đó:
+```bash
+kubectl get mariadb -n mariadb                         # cột PRIMARY, ví dụ mariadb-0
+kubectl -n mariadb exec mariadb-0 -c mariadb -- sh -c 'mariadb -uroot -p"$MARIADB_ROOT_PASSWORD" -e "
+  CREATE TABLE IF NOT EXISTS openemr.ha_probe (id INT AUTO_INCREMENT PRIMARY KEY, ts DATETIME(3) DEFAULT NOW(3));
+  TRUNCATE TABLE openemr.ha_probe"'                    # đổi mariadb-0 thành pod PRIMARY
+```
+- `-c mariadb`: pod có 2 container (`mariadb` + `agent` của operator), phải chọn container chạy MariaDB.
+- `sh -c '...'`: chạy lệnh trong shell **của container**, để `$MARIADB_ROOT_PASSWORD` (biến môi trường của container,
+  lấy từ secret `mariadb-root`) được thay ở trong đó; mật khẩu không đi qua terminal của mình.
+- `DATETIME(3)` = thời gian có phần nghìn giây; `DEFAULT NOW(3)` tự điền lúc ghi.
+- `TRUNCATE`: xoá hết dòng, id đếm lại từ 1, để mỗi lần demo đếm từ đầu.
+- Bảng nằm trong DB `openemr` vì user `openemr` (watcher dùng) chỉ có quyền ở đó. Xoá ở bước dọn dẹp.
+
+**0.4. Pod theo dõi** [`tests/watcher.yaml`](../tests/watcher.yaml): đặt thẳng lên master (master không bị tắt ở bài
+nào), gồm 2 container:
+
+| Container | Mỗi lần | Dòng in ra | Ý nghĩa |
+|---|---|---|---|
+| `web` (2 s) | gọi `/livez` và `/readyz` qua Service `openemr` | `live=200 db=ok` | `live`: mã HTTP của PHP. `db`: `readyz` nói gì về DB (`ok` / `FAIL` / `ERR` / `000` = không ai trả lời) |
+| `db` (1 s) | `INSERT` 1 dòng vào `ha_probe` qua `mariadb-primary`, bằng user `openemr` | `ok id=57 host=mariadb-0` | `ok` chỉ in ra khi server đã xác nhận COMMIT; `host` = pod đang làm primary. `ERR ...` = dòng lỗi đầu tiên |
+
+```bash
+kubectl -n openemr delete pod watcher --force --grace-period=0 --ignore-not-found   # xoá watcher cũ nếu còn
+kubectl apply -f tests/watcher.yaml
+kubectl -n openemr wait pod watcher --for=condition=Ready --timeout=120s
+kubectl -n openemr logs -f watcher -c web       # terminal 1, để chạy suốt 1e
+kubectl -n openemr logs -f watcher -c db        # terminal 2
+```
+- `--force --grace-period=0`: xoá ngay khỏi API, không chờ pod tự tắt. Dùng được vì watcher không giữ dữ liệu, và cần
+  khi watcher cũ kẹt `Unknown` (cluster từng bị tắt). `--ignore-not-found`: không báo lỗi nếu chưa có.
+- `kubectl wait --for=condition=Ready`: đứng chờ tới khi pod Ready (tối đa 120 s).
+- Watcher dùng user `openemr`, **không dùng root**: nếu Service lỡ trỏ vào replica, `read_only` từ chối lệnh ghi.
+  Root thì vẫn ghi được (quyền `READ ONLY ADMIN`, xem 1c) và làm hỏng replica.
+- Service chỉ gửi request tới pod **Ready**. Nếu DB chết lâu hơn ~30 s (readiness hỏng 3 lần × 10 s), pod OpenEMR bị
+  rút khỏi Service → `web` in `live=000 db=000` dù PHP vẫn chạy. Đúng thiết kế.
+
+### Lệnh kiểm tra (chạy sau mỗi bài, ở terminal 3)
+
+**K1. Trạng thái chung:**
+```bash
+kubectl get mariadb -n mariadb
+kubectl -n mariadb get pods -o wide
+kubectl -n openemr get pods -o wide
+kubectl -n mariadb get svc mariadb-primary -o jsonpath='{.spec.selector.statefulset\.kubernetes\.io/pod-name}'; echo
+```
+Đúng: `READY True`, `STATUS Running`; 3 pod `mariadb-N` `2/2`; OpenEMR `1/1`; dòng cuối (Service `mariadb-primary`
+đang gửi vào pod nào) **trùng** cột `PRIMARY`.
+
+**K2. Từng pod: vai trò, vị trí dữ liệu, số dòng:**
+```bash
+for p in mariadb-0 mariadb-1 mariadb-2; do
+  kubectl -n mariadb exec $p -c mariadb -- sh -c 'mariadb -uroot -p"$MARIADB_ROOT_PASSWORD" -N -e "
+    SELECT @@hostname, IF(@@read_only, \"replica\", \"PRIMARY\"), @@gtid_current_pos,
+           (SELECT COUNT(*) FROM openemr.ha_probe), (SELECT COUNT(*) FROM openemr.patient_data)"'
+done
+kubectl -n openemr logs watcher -c db | grep -c ' ok '
+```
+- `for p in ...; do ...; done`: vòng lặp bash, chạy lệnh bên trong lần lượt với `p` = từng tên pod.
+- `-N`: không in tên cột, mỗi pod 1 dòng: `tên  vai  GTID  số_dòng_ha_probe  số_bệnh_nhân`.
+- `\"replica\"`: chuỗi trong SQL viết bằng nháy kép (MariaDB cho phép); `\` để nháy kép đi qua được shell.
+- `grep -c ' ok '`: đếm số dòng `ok` watcher đã in.
+
+Đúng:
+- Đúng **1** pod `PRIMARY`, trùng cột `PRIMARY` ở K1.
+- 3 pod **cùng GTID** và cùng số dòng (hoặc kém nhau 1-2 vì watcher đang ghi, pod hỏi sau thấy nhiều hơn).
+- Số bệnh nhân = 1 (tạo ở 1d).
+- **Số dòng `ha_probe` trên primary ≥ số dòng `ok`** → không mất giao dịch nào đã báo thành công. Có thể lớn hơn: đôi
+  khi COMMIT xong nhưng câu trả lời không về tới client (kết nối đứt đúng lúc), client in `ERR` dù dòng đã ghi.
+  **Nhỏ hơn = mất dữ liệu**, điều semi-sync phải ngăn.
+- Pod đang không chạy (bài 4) thì lệnh `exec` của pod đó báo lỗi, bỏ qua.
+
+**K3. Từng replica đang chép từ đâu** (operator có thể báo replica khoẻ dù nó chép từ nhầm nguồn):
+```bash
+for p in mariadb-0 mariadb-1 mariadb-2; do
+  echo "== $p"
+  kubectl -n mariadb exec $p -c mariadb -- sh -c 'mariadb -uroot -p"$MARIADB_ROOT_PASSWORD" -e "SHOW REPLICA STATUS\G"' |
+    grep -E ' (Master_Host|Slave_IO_Running|Slave_SQL_Running|Last_IO_Error|Last_SQL_Error|Gtid_IO_Pos):'
+done
+```
+- `\G`: in kết quả dọc (mỗi cột 1 dòng) thay vì bảng ngang rất dài; `grep -E` chỉ giữ vài dòng cần xem.
+
+Đúng: primary in trống (nó không chép từ ai). Mỗi replica: `Master_Host: <primary>.mariadb-internal...`,
+`Slave_IO_Running: Yes`, `Slave_SQL_Running: Yes`, 2 dòng `Last_..._Error` trống, `Gtid_IO_Pos` ≈ GTID của primary.
+
+**Nếu 1 replica có `Master_Host` không phải primary** (lỗi operator, xem bảng tóm tắt): trỏ tay nó về primary. Chỉ đổi
+**nguồn** chép; user, mật khẩu, chế độ GTID giữ nguyên:
+```bash
+kubectl -n mariadb exec mariadb-2 -c mariadb -- sh -c 'mariadb -uroot -p"$MARIADB_ROOT_PASSWORD" -e "
+  STOP REPLICA;
+  CHANGE MASTER TO MASTER_HOST=\"mariadb-0.mariadb-internal.mariadb.svc.cluster.local\";
+  START REPLICA"'                      # mariadb-2 = replica bị sai, mariadb-0 = primary hiện tại: đổi cho đúng
+```
+Rồi chạy lại K3. Nếu replica báo lỗi `1236` (có giao dịch primary không có), operator tự dựng lại nó từ PhysicalBackup
+(`STATUS Recovering replicas`, xem *Theo dõi phục hồi* ở bài 3).
+
+### Bài 1. Xoá pod OpenEMR
+
+Đăng nhập web trước (port-forward như 1d), mở trang bệnh nhân.
+```bash
+kubectl -n openemr delete pod -l app.kubernetes.io/name=openemr; date
+kubectl -n openemr get pods -o wide -w        # chờ pod mới 1/1 rồi Ctrl+C
+```
+Mong đợi:
+- Watcher `web`: `000` ngay khi bắt đầu xoá (pod đang tắt bị rút khỏi Service), rồi `200 ok` khi pod mới Ready.
+  `db` **không bị ảnh hưởng** (MariaDB không bị đụng tới).
+- Thứ tự: pod cũ `Terminating` (preStop `sleep 10` + tắt Apache) → Longhorn tháo volume → pod mới gắn volume →
+  `sites-init` in `already initialized, skipping` → script vài giây (`$config = 1` nên không cài lại) → Ready.
+- `kubectl port-forward` **chết** theo pod cũ (nó nối vào 1 pod cụ thể, không phải Service) → chạy lại:
+  `kubectl -n openemr port-forward svc/openemr 18081:80`.
+- Trình duyệt **bị đăng xuất**: session PHP lưu dạng file trong container, pod mới không có. Tab đang mở hiện trang
+  trắng HTTP 400 (cookie session cũ) → mở lại URL gốc `http://localhost:18081/`. Bản chính thức dùng Redis để giữ
+  session; ta chấp nhận điểm yếu này.
+
+Kiểm tra không cài lại (không có dòng `Running quick setup`):
+```bash
+kubectl -n openemr logs deploy/openemr -c sites-init
+kubectl -n openemr logs deploy/openemr -c openemr | grep -E 'Running quick setup|TIMING\] Total|Starting Apache'
+```
+Rồi chạy K1, K2.
+
+### Bài 2. Switchover: đổi primary có kế hoạch
+
+Chọn 1 replica làm primary mới. **Trước khi đổi, chạy K3**: replica đích phải chép từ primary hiện tại và `Gtid_IO_Pos`
+bằng primary. Switchover khoá ghi trên primary trong lúc chờ replica đích bắt kịp; replica chép nhầm nguồn thì không
+bao giờ kịp → treo, OpenEMR không ghi được.
+```bash
+kubectl get mariadb -n mariadb                            # cột PRIMARY hiện tại
+kubectl -n mariadb get pods -o wide                       # pod nào ở node nào
+kubectl patch mariadb mariadb -n mariadb --type=merge \
+  -p '{"spec":{"replication":{"primary":{"podIndex":2}}}}'; date     # 2 = mariadb-2; chọn 1 replica, đổi số cho đúng
+kubectl get mariadb -n mariadb -w                         # chờ PRIMARY đổi, STATUS Running rồi Ctrl+C
+```
+- `kubectl patch --type=merge -p '<JSON>'`: sửa đúng 1 trường của object, không cần file. Ở đây đổi
+  `spec.replication.primary.podIndex`, trường operator dùng để biết pod nào phải là primary.
+- `-w` (watch): in thêm 1 dòng mỗi khi object đổi: `STATUS` qua `Switching primary to 'mariadb-2'` rồi về `Running`.
+
+Operator làm 6 bước (tài liệu operator, mục *Primary switchover*):
+1. Khoá primary cũ bằng `FLUSH TABLES WITH READ LOCK`.
+2. Bật `read_only` trên primary cũ.
+3. Chờ mọi replica chép kịp (tối đa `syncTimeout` 10 s, hết thì thử lại).
+4. Nâng replica đã chọn lên primary.
+5. Nối các replica vào primary mới.
+6. Biến primary cũ thành replica.
+
+Vì dừng ghi **trước** rồi mới đổi, switchover không thể mất dữ liệu.
+
+Mong đợi: `db` vài dòng `ERR` trong vài giây (bị khoá hoặc `read-only`), rồi `ok ... host=mariadb-2`. `web` có thể
+`db=FAIL` 1-2 lần, `live=200` suốt, **OpenEMR không restart** (PHP mở kết nối mới cho mỗi request, nên tự đi theo
+`mariadb-primary`). Rồi chạy K1, K2, K3 (cột `RESTARTS` của OpenEMR vẫn như cũ).
+
+**Nếu `STATUS` lặp `timeout waiting for replica to be synced`** quá 1 phút: huỷ bằng cách đặt `podIndex` về **primary
+hiện tại** (số trong cột `PRIMARY`), rồi sửa replica bằng K3:
+```bash
+kubectl patch mariadb mariadb -n mariadb --type=merge \
+  -p '{"spec":{"replication":{"primary":{"podIndex":0}}}}'     # 0 = primary hiện tại, đổi cho đúng
+```
+
+> **Helm và thực tế lệch nhau.** `database/cluster-values.yaml` ghi `podIndex: 0`. Lần `helm upgrade mariadb` sau,
+> Helm đặt lại `0` → **switchover ngoài ý muốn**. Bước dọn dẹp đưa primary về `0` cho khớp file.
+
+### Bài 3. Failover: primary chết bất ngờ
+
+```bash
+kubectl get mariadb -n mariadb                            # cột PRIMARY, ví dụ mariadb-2
+kubectl -n mariadb delete pod mariadb-2; date             # đổi thành pod PRIMARY
+kubectl get mariadb -n mariadb -w                         # chờ PRIMARY đổi, STATUS Running rồi Ctrl+C
+```
+Lần này không ai báo trước. Operator thấy primary không còn Ready, `autoFailover: true` (1c) → chọn replica mới. Ứng
+viên phải: đang `Ready`, chạy đủ 2 luồng IO + SQL, không còn sự kiện chưa áp dụng. Trong các ứng viên, chọn replica có
+GTID cao nhất (đã nhận nhiều dữ liệu nhất).
+
+Mong đợi (đo 21/12 với cấu hình hiện tại):
+
+| Khoảng | Watcher `db` | Vì sao |
+|---|---|---|
+| ~30 s đầu | `ERR 2002 Can't connect` | Pod primary đang tắt / được tạo lại |
+| ~50 s tiếp | `ERR 1290 ... --read-only option` | StatefulSet tạo lại pod **cùng tên**, Service (chọn theo tên pod) vẫn trỏ vào nó vì failover chưa xong. Nhờ `semiSyncBootAsReplica: true` pod này lên ở `read_only` → **từ chối** ghi thay vì nhận `ok` giả |
+| sau ~80 s | `ok ... host=<pod mới>` | Failover xong, Service chuyển sang primary mới |
+
+- Pod vừa xoá quay lại (cùng tên, cùng PVC, cùng node) làm **replica** của primary mới.
+- **Semi-sync** là lý do không mất dữ liệu: mỗi dòng `ok` nghĩa là ít nhất 1 replica đã nhận dòng đó **trước khi**
+  client được trả lời (`AfterSync`). Failover chọn replica GTID cao nhất → dòng `ok` cuối cùng phải còn.
+- Gián đoạn ghi ~1 phút là chi phí của failover, khác với mất dữ liệu.
+
+Kiểm tra: K1, K2 (**số dòng ≥ số `ok`**), K3 (**cả 2 replica** chép từ primary mới), rồi:
+```bash
+kubectl get mariadb mariadb -n mariadb -o jsonpath='{.spec.replication.primary.podIndex} {.status.currentPrimary}'; echo
+```
+`spec.podIndex` (điều mình khai báo) phải khớp `status.currentPrimary` (thực tế): sau failover operator **tự sửa**
+`spec` → `helm upgrade` sau không kéo primary về chỗ cũ ngoài ý muốn (trừ khi file ghi số khác, xem bài 2).
+
+**Theo dõi phục hồi** (khi K1 thấy `STATUS Recovering replicas`, hoặc K3 thấy lỗi `1236`). Mở 2 terminal:
+```bash
+watch -n 5 'kubectl -n mariadb get physicalbackups,jobs,pods,pvc'
+kubectl -n mariadb-system logs -f deploy/mariadb-operator | grep -iE 'recover|physicalbackup|bootstrap'
+```
+- `watch -n 5 '<lệnh>'`: chạy lại lệnh mỗi 5 s, toàn màn hình. `Ctrl+C` để thoát.
+- Thứ tự mong đợi: 1 `PhysicalBackup` mới tên `mariadb-pb-recovery` (`COMPLETE True`, chụp từ 1 pod khoẻ) → pod
+  replica lỗi bị dựng lại, kèm 1 pod `...-pb-init-...` chép backup vào PVC (`Completed`) → `STATUS Running`.
+- Giao dịch có trên replica lỗi mà primary không có bị **bỏ đi**. Ở hệ thống thật phải xem từng giao dịch đó trước.
+- 15 phút không tiến triển: chụp `kubectl -n mariadb describe pod <pod kẹt>` + log operator để xem.
+
+### Bài 4. Tắt node chạy cả OpenEMR và primary
+
+> Chỉ làm khi K1-K3 đều đúng (3 pod khoẻ, 2 replica chép từ primary, GTID khớp).
+
+**Cách làm (đã chốt sau nhiều lần thử):** tắt node → chờ ~2 phút xem operator có tự failover không → nếu không,
+**failover tay** bằng `patch podIndex` sang replica có GTID cao nhất → bật lại node. Ở operator 26.10.2, xoá pod primary
+(bài 3) thì failover tự chạy, nhưng mất **cả node** thì 2 lần thử operator đều không tự failover (xem bảng tóm tắt).
+Phải failover tay **trong vài phút đầu**:
+- Replica chỉ được coi là ứng viên khi còn `Ready`. Sau ~90 s mất primary (`slave_net_timeout` 60 s + readiness hỏng
+  3 × 10 s), cả 2 replica thành `NotReady`. `patch` tay vẫn ép được, nhưng làm sớm thì sạch hơn.
+- Lỗi replica kéo dài quá `errorDurationThreshold` (30 m) thì operator bắt đầu dựng lại replica.
+
+**Bước 1. Đưa primary về cùng node với pod OpenEMR**, để cả hai chết cùng lúc:
+```bash
+kubectl -n openemr get pods -o wide                       # cột NODE của pod openemr-..., ví dụ rke2-worker
+kubectl -n mariadb get pods -o wide                       # pod mariadb-N nằm trên node đó, ví dụ mariadb-0
+kubectl get mariadb -n mariadb                            # nếu PRIMARY đã là pod đó: bỏ qua lệnh patch dưới
+kubectl patch mariadb mariadb -n mariadb --type=merge \
+  -p '{"spec":{"replication":{"primary":{"podIndex":0}}}}'     # 0 = số của pod mariadb-N vừa tìm, đổi cho đúng
+kubectl get mariadb -n mariadb -w                         # chờ PRIMARY đổi, STATUS Running rồi Ctrl+C
+```
+Chạy K3 sau switchover: cả 2 replica chép từ primary mới.
+
+**Bước 2. Kiểm tra operator và webhook còn ít nhất 1 pod ở node KHÁC node sắp tắt:**
+```bash
+kubectl -n mariadb-system get pods -o wide
+```
+
+**Bước 3. Tắt node** (giống bài 3 của Odoo/Fineract). Ghi giờ để đối chiếu với log watcher:
+```bash
+aws ec2 describe-instances --filters "Name=tag:Name,Values=devops-rke2-worker" "Name=instance-state-name,Values=running" \
+  --query "Reservations[0].Instances[0].InstanceId" --output text     # đổi rke2-worker thành node ở bước 1; ra i-xxxx
+aws ec2 stop-instances --force --instance-ids i-xxxxxxxxxxxxxxxxx; date     # dán ID vừa in
+```
+Theo dõi ở terminal 3:
+```bash
+watch -n 5 'kubectl get nodes; kubectl get mariadb -n mariadb; kubectl -n mariadb get pods -o wide; kubectl -n openemr get pods -o wide'
+```
+- ~40-50 s: node `NotReady` (kube-controller-manager không còn nghe kubelet báo) → pod trên đó thành không Ready.
+- Nếu operator tự failover: cột `PRIMARY` đổi, watcher `db` in `ok` với `host` mới → bỏ qua bước 4.
+
+**Bước 4. Failover tay** (nếu ~2 phút sau khi tắt mà `PRIMARY` chưa đổi). Hỏi GTID của 2 replica còn sống (bỏ pod trên
+node đã tắt, lệnh của nó sẽ lỗi):
+```bash
+for p in mariadb-1 mariadb-2; do                          # 2 pod KHÔNG nằm trên node đã tắt, đổi cho đúng
+  kubectl -n mariadb exec $p -c mariadb -- sh -c 'mariadb -uroot -p"$MARIADB_ROOT_PASSWORD" -N -e "SELECT @@hostname, @@gtid_current_pos"'
+done
+```
+GTID dạng `0-10-8588` = `domain-server_id-số thứ tự`; so **số cuối**, chọn pod lớn hơn (bằng nhau thì chọn pod nào cũng
+được). Semi-sync đảm bảo ít nhất 1 trong 2 có đủ mọi dòng đã `ok`.
+```bash
+kubectl patch mariadb mariadb -n mariadb --type=merge \
+  -p '{"spec":{"replication":{"primary":{"podIndex":1}}}}'; date     # 1 = pod có GTID cao nhất, đổi cho đúng
+kubectl get mariadb -n mariadb -w                         # chờ PRIMARY đổi rồi Ctrl+C
+```
+Kiểm tra failover đã **thật sự phục vụ ghi**:
+```bash
+kubectl -n mariadb get svc mariadb-primary -o jsonpath='{.spec.selector.statefulset\.kubernetes\.io/pod-name}'; echo
+kubectl -n mariadb get endpoints mariadb-primary
+kubectl -n openemr logs watcher -c db --tail=5
+```
+Đúng: selector = pod mới, `ENDPOINTS` có 1 IP, watcher in `ok host=<pod mới>`. Nếu selector vẫn là pod trên node chết
+(`ENDPOINTS <none>`) quá 2 phút: chụp `kubectl get mariadb mariadb -n mariadb -o yaml | grep -A30 conditions:` để xem
+operator đang kẹt ở bước nào; bước 5 (bật node) sẽ gỡ kẹt.
+
+Diễn biến phía OpenEMR (không phụ thuộc failover):
+
+| Khoảng | OpenEMR |
+|---|---|
+| 0 s | `web`: `000` (request tới pod trên node chết không có trả lời) |
+| +300 s | Hết toleration mặc định (300 s) → pod bị đuổi, pod mới lên worker còn lại; Longhorn chuyển volume `sites` sang (bản sao trên 2 node kia vẫn còn) |
+| +1-2 phút | Script nhanh (đã cài) → `200 ok`, **nếu DB đã có primary**; chưa có thì pod `0/1` và restart (liveness) tới khi có |
+
+Với app 1 pod, **thời gian chờ phát hiện** (300 s) chiếm phần lớn, giống Odoo/Fineract.
+
+**Vì sao pod MariaDB trên node chết không chuyển sang node khác?** Hết 300 s, pod bị đuổi (`TaintManagerEviction`) và
+StatefulSet tạo pod mới cùng tên, nhưng pod mới **`Pending`** (hoặc kẹt `Init` với `FailedAttachVolume`): anti-affinity
+cấm đặt cạnh 2 pod MariaDB kia, còn PVC `longhorn-db` của nó (1 bản sao) nằm trên chính node đã chết. StatefulSet cam
+kết mỗi tên chỉ có **tối đa 1 pod** chạy, vì K8s không biết pod cũ đã thật sự dừng hay chỉ đứt mạng (có thể vẫn đang
+ghi vào đĩa). Pod chỉ chạy lại khi node quay về → cluster chạy 2/3 trong lúc đó.
+
+**Bước 5. Bật lại node:**
+```bash
+aws ec2 start-instances --instance-ids i-xxxxxxxxxxxxxxxxx     # ID ở bước 3
+watch -n 5 'kubectl get nodes; kubectl get mariadb -n mariadb; kubectl -n mariadb get pods -o wide'
+```
+Chờ node `Ready`, 3 pod MariaDB `2/2`, `STATUS Running` (có thể qua `Recovering replicas` vài phút nếu operator dựng
+lại pod vừa về, xem *Theo dõi phục hồi* ở bài 3). Rồi chạy K1, K2, K3: pod vừa về phải là **replica** chép từ primary
+mới. Pod OpenEMR mới vẫn ở node kia (K8s không tự dời pod về).
+
+### Dọn dẹp
+
+```bash
+kubectl delete -f tests/watcher.yaml --force --grace-period=0
+kubectl get mariadb -n mariadb                            # cột PRIMARY
+kubectl -n mariadb exec mariadb-0 -c mariadb -- sh -c 'mariadb -uroot -p"$MARIADB_ROOT_PASSWORD" -e "DROP TABLE openemr.ha_probe"'   # đổi thành pod PRIMARY
+kubectl patch mariadb mariadb -n mariadb --type=merge \
+  -p '{"spec":{"replication":{"primary":{"podIndex":0}}}}'     # đưa primary về mariadb-0 cho khớp cluster-values.yaml
+kubectl get mariadb -n mariadb -w                         # chờ PRIMARY mariadb-0, Running rồi Ctrl+C
+```
+Chạy K3 lần cuối: 2 replica chép từ `mariadb-0`.
+
+### Kết quả
+
+| Bài | Gián đoạn web (watcher `web`) | Gián đoạn ghi DB (watcher `db`) | Số dòng / dòng `ok` | OpenEMR restart | Repo trước |
+|---|---|---|---|---|---|
+| 1. Xoá pod OpenEMR | **~1 phút** `000`. Tab đang mở bị HTTP 400 trắng (session mất), vào lại URL gốc | 0 (không đụng DB) | đủ | Pod mới, chuyển sang worker khác | Odoo 34 s, Fineract 2 phút 30 s |
+| 2. Switchover | 0 (`web` luôn `200 ok`) | **~2 s** | đủ | Không | pg promote: Odoo ~7 s, Fineract ~2 s |
+| 3. Failover (xoá pod primary) | Không gián đoạn | **~80 s**: 33 s `Can't connect`, rồi `ERR 1290 --read-only` tới khi failover xong | **254 / 253: không mất** | Không | (chưa làm với pg) |
+| 4. Tắt node (OpenEMR + primary) | **~33 phút** (02:36:20 → 03:09:54): pod OpenEMR mới lên worker-2 sau 300 s nhưng `0/1`, restart 5 lần vì DB chưa có primary | **~33 phút** (02:36:22 → 03:09:44): operator **không tự failover**; failover tay `podIndex 1` thành công ở tầng DB nhưng Service chỉ chuyển sau khi bật lại node (recovery 5m đã chen vào, nay nâng lên 30m) | **231 / 231: không mất** | Pod mới ở worker-2 | Odoo 7 phút 7 s, Fineract 8 phút 31 s |
+
+Bài 4 ghi thêm: operator có tự failover không; giờ tắt node, giờ node `NotReady`, giờ `patch` (nếu failover tay), giờ
+watcher `db` in `ok` trở lại.
+
+### Commit
+
+```bash
+cd ~/hospital-platform
+git add tests/watcher.yaml README.md docs/01-deploy.md database/cluster-values.yaml database/operator-values.yaml
+git commit -m "Add HA tests and replica recovery"
+git push
+```
+Sau khi điền kết quả bài 4: `git commit -am "Record HA test results"` rồi `git push`.

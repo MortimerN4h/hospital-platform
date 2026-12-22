@@ -25,7 +25,8 @@ hospital-platform/
 ├── docs/
 │   └── 01-deploy.md       # phase 1, từng bước (1a-1e)
 ├── database/              # mariadb-operator + cluster MariaDB (bước 1b, 1c)
-└── helm/openemr/          # Helm chart tự viết cho OpenEMR (bước 1d)
+├── helm/openemr/          # Helm chart tự viết cho OpenEMR (bước 1d)
+└── tests/watcher.yaml     # pod theo dõi khi test HA (bước 1e)
 ```
 Các phase sau sẽ thêm `.github/workflows/`, `security/`, `monitoring/`, `logging/`.
 

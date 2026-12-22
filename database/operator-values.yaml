@@ -15,9 +15,22 @@ logLevel: INFO                # default
 clusterName: cluster.local    # default: cluster DNS domain (RKE2 uses cluster.local)
 currentNamespaceOnly: false   # default: watch MariaDB objects in ALL namespaces (the cluster lives in ns "mariadb")
 
+# Step 1e, test 4 (node loss) showed why HA: the operator and the webhook were single pods. When the node holding the
+# webhook died, every change of the MariaDB object was rejected ("failed calling webhook") → no failover for 6 minutes,
+# then no ready replica left to promote. Now 2 pods each, on 2 different nodes: one node down always leaves one.
 ha:
-  enabled: false              # default: 1 operator pod. If it is down, running databases keep working; only changes/failover wait
-  replicas: 3                 # default, used only when ha.enabled=true
+  enabled: true               # default false (1 pod). true = several pods, one "leader" does the work (--leader-elect), others wait
+  replicas: 2                 # default 3. 2 is enough to survive one node; 3 would need all 3 nodes
+
+# Required anti-affinity: never 2 operator pods on the same node (chart sample, recommended with ha.enabled).
+affinity:                     # default {}
+  podAntiAffinity:
+    requiredDuringSchedulingIgnoredDuringExecution:
+      - labelSelector:
+          matchLabels:
+            app.kubernetes.io/name: mariadb-operator
+            app.kubernetes.io/instance: mariadb-operator
+        topologyKey: kubernetes.io/hostname   # "different node" (one value per node)
 
 metrics:
   enabled: false              # default. Turned on in the Monitoring phase (needs Prometheus Operator CRDs for ServiceMonitor)
@@ -25,7 +38,8 @@ metrics:
 resources: {}                 # default: no request/limit. Operator uses very little CPU; no request = takes no reserved room on any node
 
 pdb:
-  enabled: false              # default
+  enabled: true               # default false. "kubectl drain" may evict only 1 operator pod at a time
+  maxUnavailable: 1           # default
 
 # Admission webhook: checks MariaDB/Database/User... objects BEFORE they are saved (e.g. rejects an even replica count).
 webhook:
@@ -35,10 +49,27 @@ webhook:
       enabled: false          # default: no cert-manager; the cert-controller below issues the webhook certificate
   port: 9443                  # default
   resources: {}               # default
+  # Webhook pods have no leader: each one answers the API server, the Service spreads calls between them.
+  ha:
+    enabled: true             # default false. The cause of the stuck failover in test 4
+    replicas: 2               # default 3
+  affinity:                   # default {}
+    podAntiAffinity:
+      requiredDuringSchedulingIgnoredDuringExecution:
+        - labelSelector:
+            matchLabels:
+              app.kubernetes.io/name: mariadb-operator-webhook
+              app.kubernetes.io/instance: mariadb-operator
+          topologyKey: kubernetes.io/hostname
+  pdb:
+    enabled: true             # default false
+    maxUnavailable: 1         # default
 
 # Issues and renews the TLS certificate of the webhook (replaces cert-manager).
 certController:
   enabled: true               # default
   caLifetime: 26280h          # default: CA valid 3 years
   certLifetime: 2160h         # default: certificate valid 90 days, renewed automatically
+  # Kept at 1 pod (default ha.enabled false): if it is down, only certificate RENEWAL waits (90-day certs);
+  # the webhook keeps serving with the current certificate.
   resources: {}               # default
