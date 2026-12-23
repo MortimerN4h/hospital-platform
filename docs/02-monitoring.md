@@ -36,8 +36,8 @@ flowchart LR
 | Bước | Nội dung |
 |---|---|
 | 2a | Chuẩn bị cluster: mở metrics của control plane RKE2 |
-| **2b** | Đọc chart, viết `monitoring/kps-values.yaml`, cài kube-prometheus-stack |
-| 2c | Khám phá: trang Targets, PromQL cơ bản, dashboard có sẵn |
+| 2b | Đọc chart, viết `monitoring/kps-values.yaml`, cài kube-prometheus-stack |
+| **2c** | Khám phá: trang Targets, PromQL cơ bản, dashboard có sẵn |
 | 2d | Giám sát app: MariaDB, CNPG, Longhorn, OpenEMR (blackbox `Probe`) |
 | 2e | Cảnh báo: `PrometheusRule` + Alertmanager gửi Slack |
 | 2f | Dashboard as code + chạy lại bài 4 của 1e, xem đồ thị và cảnh báo |
@@ -697,6 +697,24 @@ Chưa có gì gửi đi đâu: receiver mặc định là `null` cho đến 2e.
 **9. Grafana.** `http://localhost:13000` → Dashboards: thử **Node Exporter / Nodes** (CPU/RAM từng node),
 **Kubernetes / Compute Resources / Namespace (Pods)** chọn namespace `mariadb`, **etcd**. 2c sẽ đi kỹ từng cái.
 
+### Kết quả (23/12)
+
+| Hạng mục | Kết quả |
+|---|---|
+| Đĩa master | `/` 48G (dùng 41%); Longhorn master còn cấp được ~16Gi |
+| Pod | Prometheus, Alertmanager, Grafana, kube-state-metrics trên `rke2-master`; operator trên `rke2-worker`; node-exporter 3 node |
+| PVC Prometheus | 5Gi, bản sao duy nhất trên `rke2-master`, `healthy` |
+| Target | **28/28 `up`** (kubelet 9, kube-proxy 3, node-exporter 3, etcd/scheduler/controller-manager 1, apiserver 1, coredns 2...) |
+| Số chuỗi thời gian | ~90 nghìn series |
+| Mức dùng thật | Prometheus 16m / 364Mi, Grafana ~13m / 340Mi (+2 sidecar ~80Mi mỗi cái) |
+| Master | CPU request 1375m (68%); dùng thật CPU 25%, RAM 5.1/7.6 GiB (65%) |
+| Alert firing | `Watchdog`, `InfoInhibitor` (luôn có, bình thường); `CPUThrottlingHigh` cho sidecar `grafana-sc-dashboard` |
+| `KubeCPUOvercommit` | **Không** firing: Phần A đã giảm đủ request |
+
+`InfoInhibitor`: alert "giả" chart tạo để **chặn** các alert mức `info` (không gửi đi) trừ khi có alert nặng hơn
+cùng namespace. `CPUThrottlingHigh` sidecar: lúc khởi động sidecar nạp ~30 dashboard cùng lúc, vượt limit 100m → bị
+"bóp" (throttle) trong các khoảng 100ms. Mức `info`, dùng thật chỉ 1m; xử lý ở 2c (nâng limit CPU sidecar) nếu còn.
+
 ### Gỡ (nếu cần)
 
 ```bash
@@ -712,5 +730,317 @@ kubectl delete namespace monitoring
 cd ~/hospital-platform
 git add monitoring/ docs/02-monitoring.md README.md
 git commit -m "Lower control plane CPU, add kps values"
+git push
+```
+
+---
+
+## 2c. Khám phá: Targets, PromQL, dashboard có sẵn
+
+Mục tiêu: đọc được giao diện Prometheus, viết PromQL để **tự trả lời câu hỏi về cluster**, đọc dashboard Grafana và
+biết dashboard lấy số từ đâu. Cuối mục dùng PromQL tìm và sửa 1 vấn đề thật (alert `CPUThrottlingHigh`).
+Mọi số liệu "kết quả" bên dưới là đo thật ngày 23/12.
+
+### 0. Mở giao diện
+
+Giống 2b, mỗi lệnh 1 terminal, giữ chạy:
+```bash
+kubectl -n monitoring port-forward svc/kps-prometheus 19090:9090
+kubectl -n monitoring port-forward svc/kps-grafana 13000:80
+kubectl -n monitoring port-forward svc/kps-alertmanager 19093:9093
+```
+Mở `http://localhost:19090` (Prometheus), `http://localhost:13000` (Grafana, user `admin`), `http://localhost:19093`
+(Alertmanager). Editor có Remote-SSH sẽ tự chuyển tiếp cổng; nếu không thì từ máy cá nhân mở tunnel
+`ssh -L 19090:localhost:19090 -L 13000:localhost:13000 -L 19093:localhost:19093 <bastion>`.
+
+### 1. Các trang của Prometheus
+
+| Trang | Xem gì | Dùng khi |
+|---|---|---|
+| **Query** | Gõ PromQL, xem dạng bảng (Table) hoặc đồ thị (Graph) | Hỏi số liệu |
+| **Alerts** | Mọi rule cảnh báo, trạng thái `inactive` / `pending` / `firing` | Xem cái gì đang báo động |
+| Status → **Target health** | Từng target: `UP/DOWN`, nhãn, lần kéo gần nhất, mất bao lâu, lỗi | Target thiếu hoặc `DOWN` |
+| Status → **Service discovery** | Target **tìm thấy** (nhãn `__meta_*`) và nhãn **sau khi** relabel; target bị bỏ (dropped) | ServiceMonitor không ra target |
+| Status → **Configuration** | File `prometheus.yml` operator sinh ra | Kiểm tra CRD đã thành cấu hình chưa |
+| Status → **Rule health** | Mọi rule, lần tính gần nhất, lỗi | Rule viết sai |
+| Status → **TSDB status** | Số series, metric nào nhiều series nhất | Prometheus tốn RAM bất thường |
+
+**Thử:**
+1. **Target health**: bấm vào `serviceMonitor/kube-system/kps-kube-proxy/0`, thấy 3 target `http://<IP node>:10249/metrics`.
+   Cột *Labels* là các nhãn Prometheus **tự gắn** vào mọi metric của target đó: `job`, `instance`, `namespace`, `pod`,
+   `service`, `endpoint`.
+2. **Service discovery**: mở cùng job đó, di chuột vào 1 dòng. Bên trái là *Discovered labels*
+   (`__meta_kubernetes_pod_name`, `__meta_kubernetes_service_name`...: thông tin lấy từ API K8s), bên phải là *Target
+   labels* sau khi relabel (`pod="kube-proxy-rke2-master"`...). Nhãn bắt đầu bằng `__` bị xoá sau bước relabel. Số
+   `dropped` lớn là bình thường: Prometheus thấy mọi endpoint trong namespace rồi bỏ những cái không khớp selector.
+3. **TSDB status**: metric nhiều series nhất là `apiserver_request_duration_seconds_bucket` (~4700 series). Đây là
+   histogram của API server, nhân theo verb × resource × bucket. Đó là ví dụ **cardinality** (số tổ hợp nhãn) cao.
+
+Cấu hình sinh ra cũng xem được bằng lệnh (Secret do operator tạo, nén gzip):
+```bash
+kubectl -n monitoring get secret prometheus-kps-prometheus -o jsonpath='{.data.prometheus\.yaml\.gz}' | base64 -d | gunzip | less
+```
+Trong `less`: gõ `/kube-proxy` + Enter để tìm, `n` tìm tiếp, `q` thoát.
+
+### 2. Một metric trông như thế nào
+
+Xem thẳng `/metrics` của node-exporter trên master (đi qua API server, không cần port-forward):
+```bash
+NE=$(kubectl -n monitoring get pod -l app.kubernetes.io/name=prometheus-node-exporter \
+  --field-selector spec.nodeName=rke2-master -o jsonpath='{.items[0].metadata.name}')
+kubectl get --raw /api/v1/namespaces/monitoring/pods/$NE:9100/proxy/metrics | grep -A3 '^# HELP node_cpu_seconds_total'
+kubectl get --raw /api/v1/namespaces/monitoring/pods/$NE:9100/proxy/metrics | grep -c '^[a-z]'      # ~2100 dòng số liệu
+```
+- `--field-selector spec.nodeName=rke2-master`: lọc pod theo trường (không phải nhãn): pod chạy trên master.
+- `/api/v1/namespaces/<ns>/pods/<pod>:<cổng>/proxy/<đường dẫn>`: API server gọi hộ vào cổng của pod.
+
+Kết quả:
+```text
+# HELP node_cpu_seconds_total Seconds the CPUs spent in each mode.
+# TYPE node_cpu_seconds_total counter
+node_cpu_seconds_total{cpu="0",mode="idle"} 8529.21
+node_cpu_seconds_total{cpu="0",mode="iowait"} 99.94
+```
+- Mỗi dòng = **tên metric** + **nhãn** `{...}` + **giá trị**. Một tổ hợp tên + nhãn = 1 **series** (chuỗi thời gian).
+- `# HELP`: mô tả. `# TYPE`: loại metric.
+
+| Loại | Ý nghĩa | Ví dụ trong cluster | Dùng thế nào |
+|---|---|---|---|
+| **counter** | Chỉ tăng (reset về 0 khi process restart) | `node_cpu_seconds_total`, `kube_pod_container_status_restarts_total` | **Luôn** bọc `rate()` / `increase()` |
+| **gauge** | Lên xuống tự do, giá trị tại thời điểm đo | `node_memory_MemAvailable_bytes`, `etcd_server_has_leader` | Dùng thẳng |
+| **histogram** | Đếm số lần đo rơi vào từng "xô" (bucket) `le` = nhỏ hơn hoặc bằng; kèm `_sum`, `_count` | `etcd_disk_wal_fsync_duration_seconds` | `histogram_quantile()` để ra p99 |
+| **summary** | Như histogram nhưng tự tính quantile phía app | `go_gc_duration_seconds{quantile="0.5"}` | Đọc thẳng, không gộp được nhiều pod |
+
+Histogram trông thế này (etcd ghi WAL xuống đĩa, đã đếm 84 nghìn lần):
+```bash
+kubectl get --raw /api/v1/namespaces/kube-system/pods/etcd-rke2-master:2381/proxy/metrics | grep '^etcd_disk_wal_fsync_duration_seconds' | head -8
+```
+```text
+etcd_disk_wal_fsync_duration_seconds_bucket{le="0.001"} 45055    ← 45055 lần ≤ 1 ms
+etcd_disk_wal_fsync_duration_seconds_bucket{le="0.002"} 66129    ← 66129 lần ≤ 2 ms (đã gồm cả 45055 ở trên)
+etcd_disk_wal_fsync_duration_seconds_bucket{le="0.004"} 83461
+...
+```
+
+### 3. PromQL từng bước
+
+Gõ vào tab **Query** của Prometheus, bấm *Execute*; tab *Table* xem giá trị hiện tại, *Graph* xem theo thời gian.
+
+**3.1. Chọn series (selector).**
+```promql
+up
+up{job="kube-proxy"}
+up{job=~"kube-.*", instance!~"172.31.0.20.*"}
+```
+- `up`: metric Prometheus tự tạo cho mỗi target: 1 = kéo được, 0 = lỗi. Không ghi nhãn → lấy **mọi** series (28).
+- `{job="kube-proxy"}`: lọc nhãn bằng đúng. Kết quả: 3 series, mỗi node 1.
+- `=~` khớp regex, `!~` không khớp regex, `!=` khác. Ví dụ 3 = mọi job bắt đầu bằng `kube-`, trừ target trên master.
+
+Kết quả dạng này gọi là **instant vector**: mỗi series 1 giá trị tại "bây giờ".
+
+**3.2. Counter phải dùng `rate`.**
+```promql
+node_cpu_seconds_total{mode="idle", instance="172.31.0.20:9100"}
+node_cpu_seconds_total{mode="idle", instance="172.31.0.20:9100"}[5m]
+rate(node_cpu_seconds_total{mode="idle", instance="172.31.0.20:9100"}[5m])
+```
+- Câu 1: tổng số giây CPU rảnh từ lúc máy bật (8529 s...), con số tự nó vô nghĩa.
+- Câu 2: thêm `[5m]` = **range vector**: mọi mẫu trong 5 phút qua (mỗi 30 s 1 mẫu → ~10 mẫu/series). Chỉ xem dạng
+  bảng được, không vẽ được.
+- Câu 3: `rate(...[5m])` = **tốc độ tăng trung bình mỗi giây** trong 5 phút. Ra 2 series (lõi `cpu="0"` và `"1"`),
+  mỗi cái ~0.74: cứ 1 giây trôi qua thì lõi đó rảnh 0.74 giây → rảnh 74%, đang dùng 26%. `rate` tự xử lý chuyện counter reset về 0 khi restart.
+- Cửa sổ `[5m]` nên ≥ 4 lần chu kỳ kéo (30 s) để luôn có đủ mẫu. `increase(x[1h])` = `rate(x[1h]) * 3600` = tăng
+  bao nhiêu trong 1 giờ.
+
+**3.3. Gộp nhóm (aggregation).**
+```promql
+1 - avg by (instance) (rate(node_cpu_seconds_total{mode="idle"}[5m]))
+```
+- `node_cpu_seconds_total` có nhãn `cpu` (lõi 0, 1) và `mode` (idle, user, system...). `avg by (instance)` = lấy
+  trung bình, **chỉ giữ** nhãn `instance` (gộp hết các lõi). `1 - rảnh` = % CPU đang dùng.
+- `sum`, `avg`, `max`, `min`, `count` đều dùng được với `by (nhãn...)` (giữ nhãn đó) hoặc `without (nhãn...)` (bỏ
+  nhãn đó, giữ phần còn lại).
+- Kết quả 23/12: master **25%**, worker 9%, worker-2 8%.
+
+**3.4. Phép tính giữa 2 vector.**
+```promql
+1 - node_memory_MemAvailable_bytes / node_memory_MemTotal_bytes
+```
+Prometheus ghép series bên trái với series bên phải có **cùng bộ nhãn** rồi chia. Kết quả: master **58%** RAM, 2
+worker ~20%.
+
+Khi 2 bên không cùng nhãn thì phải nói ghép theo nhãn nào bằng `on (...)` (xem 3.6).
+
+**3.5. Histogram → phân vị (quantile).**
+```promql
+histogram_quantile(0.99, sum by (le) (rate(etcd_disk_wal_fsync_duration_seconds_bucket[5m])))
+```
+- `rate(..._bucket[5m])`: mỗi xô tăng bao nhiêu lần/giây trong 5 phút.
+- `sum by (le)`: gộp mọi nhãn khác, **bắt buộc giữ `le`** (biên của xô).
+- `histogram_quantile(0.99, ...)`: ước lượng p99 = 99% lần fsync nhanh hơn số này. Kết quả **~4 ms** (etcd khuyến
+  cáo < 10 ms; chậm hơn là đĩa yếu, etcd dễ mất leader).
+- Kết quả `NaN` = trong cửa sổ không có lần đo nào (0/0). Ví dụ `kubeproxy_sync_proxy_rules_duration_seconds_bucket`
+  với `[5m]` hay ra `NaN` vì kube-proxy chỉ đồng bộ khi Service/Endpoint đổi.
+
+**3.6. Vài hàm hay dùng.**
+```promql
+topk(5, sum by (namespace, pod) (container_memory_working_set_bytes{container!=""}))
+absent(up{job="kube-etcd"} == 1)
+sum by (node) (kube_pod_container_resource_requests{resource="cpu"})
+sum by (node) (kube_pod_container_resource_requests{resource="cpu"} * on (namespace, pod) group_left () (kube_pod_status_phase{phase=~"Pending|Running"} == 1))
+```
+- `topk(5, ...)`: 5 pod tốn RAM nhất: `kube-apiserver` 1.2GB, Grafana 500MB, Prometheus 400MB, mongo ~250MB.
+  `container!=""` bỏ dòng tổng của cả pod (cAdvisor có thêm 1 series không có nhãn container).
+- `absent(...)`: trả về 1 khi **không có** series nào khớp. Dùng cho alert "metric biến mất". Hiện rỗng = etcd đang `up`.
+- Câu 3 và 4 là một **bẫy thật**: câu 3 ra master **2.175** CPU request, trong khi `kubectl describe node` báo
+  1375m. Lý do: kube-state-metrics vẫn xuất request của 8 pod **đã chạy xong** (`helm-install-rke2-*`, phase
+  `Succeeded`), scheduler thì không tính chúng nữa. Câu 4 nhân với `kube_pod_status_phase == 1` để chỉ giữ pod
+  `Pending|Running` → **1.375**, khớp kubectl.
+  - `on (namespace, pod)`: chỉ ghép 2 bên theo 2 nhãn này (bên phải có nhãn `phase`, bên trái có `container`,
+    `resource`... → không trùng hết nhãn).
+  - `group_left ()`: bên trái có **nhiều** series (mỗi container 1) ghép với **1** series bên phải (mỗi pod 1).
+  - Bài học: kiểm tra số PromQL với 1 nguồn khác (kubectl) trước khi tin, nhất là khi viết alert.
+
+### 4. Bộ câu hỏi về cluster
+
+| Câu hỏi | PromQL | Kết quả 23/12 |
+|---|---|---|
+| CPU từng node dùng bao nhiêu % | `1 - avg by (instance) (rate(node_cpu_seconds_total{mode="idle"}[5m]))` | master 25%, worker 9%, worker-2 8% |
+| RAM từng node | `1 - node_memory_MemAvailable_bytes / node_memory_MemTotal_bytes` | master 58%, worker 20%, worker-2 20% |
+| Đĩa `/` từng node | `1 - node_filesystem_avail_bytes{mountpoint="/"} / node_filesystem_size_bytes{mountpoint="/"}` | master 40%, worker 62%, worker-2 65% |
+| CPU **đặt chỗ** theo node | `sum by (node) (cluster:namespace:pod_cpu:active:kube_pod_container_resource_requests)` | master 1.375, worker 0.94, worker-2 0.77 |
+| CPU **dùng thật** theo node | `sum by (node) (rate(container_cpu_usage_seconds_total{container!=""}[5m]))` | master 0.30, worker 0.09, worker-2 0.08 |
+| CPU theo namespace | `sum by (namespace) (rate(container_cpu_usage_seconds_total{container!=""}[5m]))` | kube-system 0.20, longhorn 0.11, mongodb 0.10, mariadb 0.003 |
+| PVC đầy bao nhiêu % | `kubelet_volume_stats_used_bytes / kubelet_volume_stats_capacity_bytes` | pg ~14%, mariadb 8-10%, Prometheus 2% |
+| Container restart trong 1 giờ | `increase(kube_pod_container_status_restarts_total[1h]) > 0` | rỗng (không có) |
+| Pod không chạy | `kube_pod_status_phase{phase=~"Pending\|Unknown\|Failed"} == 1` | rỗng |
+| etcd có leader không | `etcd_server_has_leader` | 1 |
+| API server p99 theo verb | `histogram_quantile(0.99, sum by (le, verb) (rate(apiserver_request_duration_seconds_bucket{verb!~"WATCH\|CONNECT"}[5m])))` | GET 8 ms, LIST 5 ms, PUT/PATCH 25 ms |
+| Pod chờ xếp lịch | `sum by (queue) (scheduler_pending_pods)` | 0 ở mọi hàng đợi |
+| Prometheus nhận bao nhiêu mẫu/giây | `sum(rate(prometheus_tsdb_head_samples_appended_total[5m]))` | ~3300 |
+| Metric nhiều series nhất | `topk(5, count by (__name__) ({__name__=~".+"}))` | apiserver/etcd histogram ~4700 mỗi cái |
+
+- Xem bảng trên GitHub/preview thì copy bình thường. Nếu copy từ file `.md` gốc: 2 câu có `\|` (cách viết dấu `|`
+  trong bảng Markdown) phải bỏ dấu `\`.
+- So 2 dòng "đặt chỗ" và "dùng thật": master đặt 1.375 nhưng dùng 0.30. Đây chính là bài học scheduler xếp theo
+  **request** từ tuần 2, giờ nhìn thấy bằng số.
+- Dòng "Pod không chạy" cố ý không dùng `kube_pod_status_ready{condition="false"}`: câu đó cũng dính 8 pod
+  `helm-install` đã xong (không Ready vì đã kết thúc).
+- `kube_*` = từ kube-state-metrics (trạng thái **object** K8s), `node_*` = node-exporter (**máy**),
+  `container_*` = cAdvisor trong kubelet (**container**), `kubelet_*`/`apiserver_*`/`etcd_*`/`scheduler_*` = chính
+  thành phần đó tự xuất.
+
+### 5. Recording rule có sẵn
+
+Dòng "CPU đặt chỗ" ở trên dùng `cluster:namespace:pod_cpu:active:kube_pod_container_resource_requests`: đây không phải
+metric gốc mà là **recording rule** do chart cài. Prometheus tính sẵn 1 câu PromQL dài (chính là câu có `on (...)
+group_left` ở 3.6) mỗi 30 s và lưu kết quả thành metric mới. Lợi ích: dashboard/alert truy vấn nhanh, và viết 1 lần
+dùng nhiều nơi.
+- Tên theo quy ước `level:metric:operations`: `node_namespace_pod_container:container_cpu_usage_seconds_total:sum_rate5m`
+  = metric `container_cpu_usage_seconds_total`, phép `sum` + `rate[5m]`, giữ nhãn node/namespace/pod/container.
+- Thử: `topk(3, node_namespace_pod_container:container_cpu_usage_seconds_total:sum_rate5m)` → apiserver 0.10,
+  2 mongod ~0.03.
+- Xem định nghĩa: Status → **Rule health**, tìm tên rule; hoặc `kubectl -n monitoring get prometheusrule
+  kps-k8s.rules.container-cpu-usage-seconds-total -o yaml`.
+
+### 6. Grafana
+
+Đăng nhập `http://localhost:13000` (user `admin`, mật khẩu lấy như bước 6 của 2b). Menu **Dashboards**: chart cài sẵn
+29 dashboard. Những cái đáng mở:
+
+| Dashboard | Xem gì |
+|---|---|
+| **Node Exporter / Nodes** | CPU, RAM, đĩa, mạng từng máy (chọn `instance` ở trên cùng) |
+| **Kubernetes / Compute Resources / Cluster** | Tổng CPU/RAM: dùng thật vs request vs limit, theo namespace |
+| **Kubernetes / Compute Resources / Namespace (Pods)** | Chọn namespace `mariadb`: CPU/RAM từng pod |
+| **Kubernetes / Compute Resources / Node (Pods)** | Chọn `rke2-master`: pod nào đang chiếm master |
+| **Kubernetes / Persistent Volumes** | % đầy của từng PVC |
+| **etcd**, **Kubernetes / API server**, **Kubernetes / Scheduler**, **Kubernetes / Controller Manager**, **Kubernetes / Proxy** | Control plane: chỉ có số vì đã mở metrics ở 2a |
+| **Prometheus / Overview** | Prometheus tự giám sát: số series, thời gian kéo |
+
+Bỏ qua: `Node Exporter / AIX`, `/ MacOS`, `Compute Resources / Multi-Cluster` (không áp dụng cho lab).
+
+**Cách đọc 1 dashboard:**
+- **Biến (variables)** ở hàng trên cùng: `datasource`, `cluster`, `namespace`, `node`... Đổi biến = cả dashboard lọc
+  lại. Bên trong, các câu PromQL viết `{namespace="$namespace"}`.
+- **Khoảng thời gian** (góc phải trên, mặc định "Last 1 hour") và **refresh** (đặt 30s để tự cập nhật khi test).
+- **Xem PromQL của 1 panel:** di chuột vào panel → menu ⋮ → **Explore** (hoặc phím `e` = Edit). Bạn sẽ thấy đúng các
+  câu như mục 3-5. Ví dụ panel *CPU Usage* của dashboard Cluster dùng recording rule
+  `node_namespace_pod_container:container_cpu_usage_seconds_total:sum_rate5m`.
+- **Explore** (menu trái): gõ PromQL tự do trên Grafana như tab Query của Prometheus, có gợi ý tên metric.
+- Dashboard có sẵn **không lưu sửa được** (chart đặt `allowUiUpdates: false`; sửa xong bấm Save sẽ báo lỗi). Muốn
+  dashboard riêng: làm ở 2f, khai báo bằng ConfigMap trong repo.
+
+### 7. Alert
+
+- Prometheus → **Alerts**: mỗi rule có 3 trạng thái. `inactive` = điều kiện sai. `pending` = điều kiện đúng nhưng chưa
+  đủ thời gian `for`. `firing` = đúng liên tục đủ `for` → gửi sang Alertmanager.
+  - Ví dụ `KubePodCrashLooping` (file `kps-kubernetes-apps`): `max_over_time(kube_pod_container_status_waiting_reason{reason="CrashLoopBackOff"}[5m]) >= 1`,
+    `for: 15m`, `severity: warning`. Pod CrashLoop liên tục 15 phút mới báo.
+  - `TargetDown`: > 10% target của 1 job `up == 0` trong 10 phút.
+- Alertmanager `http://localhost:19093`: alert được **gom nhóm** (`group_by: namespace`). Nút **Silence** để tạm tắt
+  1 alert (ví dụ trong lúc bảo trì). Receiver hiện là `null` (không gửi đi đâu) đến 2e.
+
+### 8. Thực hành: tìm và sửa `CPUThrottlingHigh`
+
+Sau 2b, alert `CPUThrottlingHigh` firing cho container `grafana-sc-dashboard` (sidecar nạp dashboard của Grafana).
+
+**Hiểu vấn đề.** Limit CPU dùng cơ chế CFS của Linux: mỗi **chu kỳ 100 ms**, container có limit `100m` chỉ được chạy
+**10 ms**. Hết 10 ms thì bị dừng tới chu kỳ sau = bị "bóp" (throttled). Trung bình dùng rất ít (1m) nhưng mỗi lần
+sidecar thức dậy đọc ConfigMap thì chạy dồn > 10 ms → chu kỳ đó bị bóp, app chạy chậm hơn.
+
+**Đo bằng PromQL:**
+```promql
+sum by (container) (increase(container_cpu_cfs_throttled_periods_total{namespace="monitoring"}[5m]))
+/
+sum by (container) (increase(container_cpu_cfs_periods_total{namespace="monitoring"}[5m]))
+```
+- `container_cpu_cfs_periods_total`: số chu kỳ 100 ms container **có chạy**.
+- `container_cpu_cfs_throttled_periods_total`: trong đó bao nhiêu chu kỳ bị bóp.
+- Kết quả trước khi sửa: `grafana-sc-dashboard` **0.5** (50% chu kỳ bị bóp), các container khác ~0.
+- Rule `CPUThrottlingHigh` (file `kps-kubernetes-resources`) dùng đúng phép chia này, báo khi > 25% trong 15 phút,
+  mức `info`.
+
+**Sửa:** [`monitoring/kps-values.yaml`](../monitoring/kps-values.yaml) nâng limit CPU của sidecar `100m` → `300m`
+(request giữ `10m`, nên không tốn thêm chỗ đặt trên master):
+```yaml
+  sidecar:
+    resources:
+      requests: {cpu: 10m, memory: 64Mi}
+      limits: {cpu: 300m, memory: 128Mi}
+```
+```bash
+cd ~/hospital-platform
+helm upgrade kps oci://ghcr.io/prometheus-community/charts/kube-prometheus-stack --version 96.9.1 \
+  -n monitoring -f monitoring/kps-values.yaml
+kubectl -n monitoring rollout status deployment kps-grafana
+kubectl -n monitoring get pod -l app.kubernetes.io/name=grafana \
+  -o jsonpath='{.items[0].spec.containers[?(@.name=="grafana-sc-dashboard")].resources}'; echo
+```
+- `helm upgrade`: áp values mới lên release đang chạy; chỉ Deployment Grafana đổi → pod Grafana được tạo lại (vài giây
+  mất UI Grafana, Prometheus không bị ảnh hưởng). `helm history kps -n monitoring` sẽ thấy REVISION 2.
+- `rollout status`: chờ pod mới Ready.
+- Lệnh cuối in resources của đúng container sidecar: phải thấy `"cpu":"300m"` ở limits.
+- Port-forward Grafana sẽ đứt (pod cũ bị xoá) → chạy lại lệnh port-forward 13000.
+
+**Kiểm tra:** chờ ~10 phút, chạy lại câu PromQL đo throttle ở trên: `grafana-sc-dashboard` về gần 0. Alert chuyển
+`inactive` (sau tối đa ~15 phút) và biến khỏi Alertmanager.
+
+### Kết quả
+
+| Hạng mục | Kết quả |
+|---|---|
+| Đã xem Target health / Service discovery / TSDB status | |
+| Câu PromQL tự viết thêm (ghi lại 1-2 câu) | |
+| Dashboard thấy hữu ích nhất | |
+| Throttle sidecar trước → sau | 0.5 → |
+| `CPUThrottlingHigh` hết firing lúc | |
+
+### Commit
+
+```bash
+cd ~/hospital-platform
+git add monitoring/kps-values.yaml docs/02-monitoring.md
+git commit -m "Explore Prometheus and fix sidecar throttling"
 git push
 ```

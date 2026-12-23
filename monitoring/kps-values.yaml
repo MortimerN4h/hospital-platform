@@ -120,7 +120,9 @@ grafana:
       enabled: true                      # default true: Prometheus + Alertmanager datasources created for us
     resources:                           # default {}; applies to each sidecar container (2 of them)
       requests: {cpu: 10m, memory: 64Mi}
-      limits: {cpu: 100m, memory: 128Mi}
+      # 2c: cpu limit 100m -> 300m. grafana-sc-dashboard was throttled ~50% of CFS periods
+      # (alert CPUThrottlingHigh) although it averages ~1m: short bursts when it lists ConfigMaps.
+      limits: {cpu: 300m, memory: 128Mi}
   nodeSelector:                          # default {}
     kubernetes.io/os: linux
     node-role.kubernetes.io/control-plane: "true"   # RKE2 label of rke2-master
