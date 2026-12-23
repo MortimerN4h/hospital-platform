@@ -1,0 +1,13 @@
+# RKE2 drop-in config for the SERVER node (rke2-master) - step 2b, part A.
+# Copied to /etc/rancher/rke2/config.yaml.d/60-resources.yaml (merged after 50-metrics.yaml).
+# Lowers the CPU REQUEST of control plane static pods to ~2-5x the measured usage (kubectl top, 22/12).
+# Request = what the scheduler reserves; RKE2 sets NO limit on these pods, so they can still use
+# idle CPU above the request. Memory requests are left at the RKE2 defaults.
+# Format: <component>-<cpu|memory>=<value>; "key+:" appends to the list (see 50-metrics.yaml).
+control-plane-resource-requests+:
+  - kube-apiserver-cpu=150m             # RKE2 default 250m; measured ~111m
+  - etcd-cpu=50m                        # RKE2 default 200m; measured ~26m
+  - kube-controller-manager-cpu=50m     # RKE2 default 200m; measured ~10m
+  - kube-scheduler-cpu=20m              # RKE2 default 100m; measured ~3m
+  - cloud-controller-manager-cpu=20m    # RKE2 default 100m; measured ~2m
+  - kube-proxy-cpu=20m                  # RKE2 default 250m; measured ~1m

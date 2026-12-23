@@ -1,0 +1,5 @@
+# RKE2 drop-in config for the AGENT nodes (rke2-worker, rke2-worker-2) - step 2b, part A.
+# Copied to /etc/rancher/rke2/config.yaml.d/60-resources.yaml. Workers only run kube-proxy
+# from the control plane components. No limit is set, so it can still burst.
+control-plane-resource-requests+:
+  - kube-proxy-cpu=20m                  # RKE2 default 250m; measured ~1m

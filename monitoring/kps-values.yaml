@@ -1,0 +1,172 @@
+# Values for chart kube-prometheus-stack 96.9.1 (Prometheus Operator v0.96.0) - step 2b.
+# Release: kps, namespace: monitoring. Only keys we change or want to make visible are listed;
+# everything else keeps the chart default (helm show values ... --version 96.9.1).
+#
+# Placement (decided 22/12 after step 2b part A freed ~825m CPU on the master):
+#   - Prometheus, Alertmanager, kube-state-metrics, Grafana -> MASTER (nodeSelector control-plane).
+#     HA tests only ever stop a WORKER (master down = whole cluster down, single etcd), so monitoring
+#     placed on the master keeps watching and alerting through every test.
+#   - Prometheus Operator -> any node (not needed during an outage).
+#   - node-exporter -> DaemonSet, all 3 nodes.
+
+# Short resource names: kps-prometheus, kps-alertmanager, kps-operator... instead of
+# kps-kube-prometheus-stack-prometheus (default: <release>-<chart>).
+fullnameOverride: kps                    # default ""
+
+crds:
+  enabled: true                          # default true: install the CRDs (ServiceMonitor, PrometheusRule...)
+  upgradeJob:
+    enabled: false                       # default false: helm upgrade does NOT update CRDs (see docs 2b)
+
+defaultRules:
+  create: true                           # default true: ~150 ready-made alert/recording rules
+
+windowsMonitoring:
+  enabled: false                         # default false: no Windows nodes
+
+# ---------------------------------------------------------------- Prometheus Operator
+prometheusOperator:
+  enabled: true                          # default true
+  admissionWebhooks:
+    enabled: true                        # default true: validate PrometheusRule/AlertmanagerConfig on create
+    # default "" -> chart uses Ignore when patch.enabled (self-signed cert job) is true.
+    # Ignore = if the webhook is down, the API server still accepts objects (unlike the
+    # mariadb-operator webhook with Fail that blocked failover in 1e step 4).
+    failurePolicy: ""
+    patch:
+      enabled: true                      # default true: Job creates the webhook cert at install time
+  nodeSelector:
+    kubernetes.io/os: linux              # default (any node)
+  resources:                             # default {}
+    requests: {cpu: 20m, memory: 64Mi}
+    limits: {cpu: 200m, memory: 256Mi}
+
+# ---------------------------------------------------------------- Prometheus
+prometheus:
+  enabled: true                          # default true
+  prometheusSpec:
+    replicas: 1                          # default 1
+    scrapeInterval: ""                   # default "" -> operator uses 30s
+    evaluationInterval: ""               # default "" -> operator uses 30s
+    retention: 7d                        # default 10d
+    retentionSize: 4GiB                  # default "": also delete old data when the TSDB passes 4GiB (PVC 5Gi)
+    walCompression: true                 # default true
+
+    # Selectors: default true = only pick ServiceMonitor/PodMonitor/... carrying label release=kps.
+    # false = pick ALL objects of that kind in every namespace (namespace selectors below are {}).
+    # Lets us write ServiceMonitors for MariaDB/CNPG/Longhorn in 2d without remembering the label.
+    serviceMonitorSelectorNilUsesHelmValues: false   # default true
+    podMonitorSelectorNilUsesHelmValues: false       # default true
+    probeSelectorNilUsesHelmValues: false            # default true
+    scrapeConfigSelectorNilUsesHelmValues: false     # default true
+    ruleSelectorNilUsesHelmValues: false             # default true
+    serviceMonitorNamespaceSelector: {}  # default {} = all namespaces
+    podMonitorNamespaceSelector: {}      # default {}
+    probeNamespaceSelector: {}           # default {}
+    scrapeConfigNamespaceSelector: {}    # default {}
+    ruleNamespaceSelector: {}            # default {}
+
+    nodeSelector:
+      kubernetes.io/os: linux            # default
+      node-role.kubernetes.io/control-plane: "true"   # RKE2 label of rke2-master
+    podAntiAffinity: "soft"              # default "soft" (only matters with replicas > 1)
+    resources:                           # default {}
+      requests: {cpu: 100m, memory: 512Mi}
+      limits: {cpu: "1", memory: 1536Mi}   # master already uses ~4.9 of 7.6 GiB: cap Prometheus, not the node
+
+    storageSpec:                         # default {} = emptyDir: data lost when the pod restarts
+      volumeClaimTemplate:
+        spec:
+          storageClassName: longhorn-db  # 1 Longhorn replica, kept on the pod's node (best-effort) = master
+          accessModes: ["ReadWriteOnce"]
+          resources:
+            requests:
+              storage: 5Gi
+
+# ---------------------------------------------------------------- Alertmanager
+alertmanager:
+  enabled: true                          # default true
+  # config: chart default (receiver "null" = alerts go nowhere). Slack comes in 2e via AlertmanagerConfig.
+  alertmanagerSpec:
+    replicas: 1                          # default 1
+    retention: 120h                      # default 120h: how long silences/notification log are kept
+    storage: {}                          # default {} = emptyDir: silences lost on restart (OK for the lab)
+    nodeSelector:
+      kubernetes.io/os: linux            # default
+      node-role.kubernetes.io/control-plane: "true"   # RKE2 label of rke2-master
+    resources:                           # default {}
+      requests: {cpu: 10m, memory: 64Mi}
+      limits: {cpu: 100m, memory: 256Mi}
+
+# ---------------------------------------------------------------- Grafana (subchart grafana 15.5.0)
+grafana:
+  enabled: true                          # default true
+  defaultDashboardsEnabled: true         # default true: ~30 dashboards (nodes, pods, etcd, apiserver...)
+  defaultDashboardsTimezone: browser     # default utc: show time in the browser's timezone
+  adminUser: admin                       # default admin (ignored when admin.existingSecret is set)
+  admin:
+    existingSecret: grafana-admin        # default "": chart would create a random password in its own Secret
+    userKey: admin-user                  # default
+    passwordKey: admin-password          # default
+  persistence:
+    enabled: false                       # default false: dashboards come from ConfigMaps (2f), no PVC needed
+  sidecar:
+    dashboards:
+      enabled: true                      # default true: load ConfigMaps labelled grafana_dashboard=1
+      label: grafana_dashboard           # default
+      labelValue: "1"                    # default
+      searchNamespace: ALL               # default ALL
+    datasources:
+      enabled: true                      # default true: Prometheus + Alertmanager datasources created for us
+    resources:                           # default {}; applies to each sidecar container (2 of them)
+      requests: {cpu: 10m, memory: 64Mi}
+      limits: {cpu: 100m, memory: 128Mi}
+  nodeSelector:                          # default {}
+    kubernetes.io/os: linux
+    node-role.kubernetes.io/control-plane: "true"   # RKE2 label of rke2-master
+  resources:                             # default {}
+    requests: {cpu: 50m, memory: 192Mi}
+    limits: {cpu: 500m, memory: 512Mi}
+
+# ---------------------------------------------------------------- kube-state-metrics (subchart 9.2.0)
+kube-state-metrics:
+  nodeSelector:
+    kubernetes.io/os: linux              # default
+    node-role.kubernetes.io/control-plane: "true"   # RKE2 label of rke2-master
+  resources:                             # default {}
+    requests: {cpu: 10m, memory: 64Mi}
+    limits: {cpu: 100m, memory: 256Mi}
+
+# ---------------------------------------------------------------- node-exporter (subchart 6.0.1)
+# DaemonSet: 1 pod per node INCLUDING master -> keep the request tiny.
+prometheus-node-exporter:
+  resources:                             # default {}
+    requests: {cpu: 10m, memory: 32Mi}
+    limits: {cpu: 200m, memory: 64Mi}
+
+# ---------------------------------------------------------------- Control plane (opened in 2a)
+kubeEtcd:
+  enabled: true                          # default true
+  service:
+    port: 2381                           # default 2381 (RKE2 etcd metrics port)
+    targetPort: 2381                     # default 2381
+    # selector: default component: etcd -> matches the RKE2 static pod
+kubeControllerManager:
+  enabled: true                          # default true
+  service:
+    port: null                           # default null -> 10257
+    targetPort: null                     # default null -> 10257 (HTTPS)
+kubeScheduler:
+  enabled: true                          # default true
+  service:
+    port: null                           # default null -> 10259
+    targetPort: null                     # default null -> 10259 (HTTPS)
+kubeProxy:
+  enabled: true                          # default true
+  service:
+    port: 10249                          # default 10249
+    targetPort: 10249                    # default 10249
+    selector:                            # default k8s-app: kube-proxy (kubeadm); RKE2 pods are labelled:
+      component: kube-proxy
+coreDns:
+  enabled: true                          # default true; default selector k8s-app: kube-dns matches rke2-coredns (:9153)

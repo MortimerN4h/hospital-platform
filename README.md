@@ -29,7 +29,8 @@ hospital-platform/
 ├── helm/openemr/          # Helm chart tự viết cho OpenEMR (bước 1d)
 ├── tests/watcher.yaml     # pod theo dõi khi test HA (bước 1e)
 └── monitoring/            # phase 2: Prometheus + Grafana
-    └── rke2/              # file drop-in mở metrics control plane RKE2 (bước 2a)
+    ├── rke2/              # file drop-in RKE2: mở metrics (2a), giảm CPU request control plane (2b)
+    └── kps-values.yaml    # values chart kube-prometheus-stack (bước 2b)
 ```
 Các phase sau sẽ thêm `.github/workflows/`, `security/`, `logging/`.
 
