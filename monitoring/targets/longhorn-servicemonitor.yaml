@@ -1,0 +1,26 @@
+# Step 2d: scrape Longhorn (volumes, replicas, disks, nodes).
+# ServiceMonitor = "scrape the endpoints (pods) behind Services matching this selector".
+# Prometheus does NOT go through the Service's ClusterIP: it scrapes EVERY pod behind it.
+# Here: Service longhorn-backend (label app=longhorn-manager) -> 3 longhorn-manager pods (1 per node),
+# port "manager" 9500, path /metrics. Each manager only reports what lives on ITS node
+# (its disks, the replicas/engines it runs), so all 3 must be scraped.
+# Alternative: metrics.serviceMonitor.enabled=true in the Longhorn chart (repo devops-lab); kept here
+# so that every scrape target of the cluster lives in this repo.
+apiVersion: monitoring.coreos.com/v1
+kind: ServiceMonitor
+metadata:
+  name: longhorn
+  namespace: monitoring
+spec:
+  namespaceSelector:
+    matchNames: [longhorn-system]    # default: only the ServiceMonitor's own namespace
+  selector:
+    matchLabels:
+      app: longhorn-manager          # Service longhorn-backend has this label
+  jobLabel: ""                       # default: job = Service name (longhorn-backend)
+  endpoints:
+    - port: manager                  # Service port NAME (not number)
+      path: /metrics                 # default
+      scheme: http                   # default
+      interval: 30s                  # default: empty = global 30s
+      scrapeTimeout: 10s             # default: empty = global 10s

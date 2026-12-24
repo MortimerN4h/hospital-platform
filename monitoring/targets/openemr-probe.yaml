@@ -1,0 +1,47 @@
+# Step 2d: check OpenEMR from the outside through the blackbox exporter (monitoring/blackbox-values.yaml).
+# Probe = "ask the prober to test these URLs with this module". Prometheus scrapes
+#   http://blackbox.monitoring.svc:9115/probe?module=<module>&target=<url>
+# and gets probe_success (1/0), probe_duration_seconds, probe_http_status_code...
+# The URL goes through the Service "openemr" (like a user's request would), not a fixed pod IP:
+# a restarted/moved pod is still checked.
+apiVersion: monitoring.coreos.com/v1
+kind: Probe
+metadata:
+  name: openemr-ready
+  namespace: monitoring
+spec:
+  jobName: openemr-ready             # default: "probe/<namespace>/<name>"
+  module: openemr_ready              # app + DB + sessions + disk ("status":"ready" and "database":true)
+  prober:
+    url: blackbox.monitoring.svc:9115   # required: host:port of the blackbox Service
+    path: /probe                     # default
+    scheme: http                     # default
+  interval: 15s                      # default: empty = global 30s; shorter to see outages in HA tests
+  scrapeTimeout: 10s                 # default: empty = global 10s
+  targets:
+    staticConfig:
+      static:
+        - http://openemr.openemr.svc/meta/health/readyz
+      labels:
+        app: openemr                 # extra label on every series of this Probe
+---
+apiVersion: monitoring.coreos.com/v1
+kind: Probe
+metadata:
+  name: openemr-live
+  namespace: monitoring
+spec:
+  jobName: openemr-live
+  module: openemr_live               # only PHP/Apache alive, no DB check
+  prober:
+    url: blackbox.monitoring.svc:9115
+    path: /probe
+    scheme: http
+  interval: 15s
+  scrapeTimeout: 10s
+  targets:
+    staticConfig:
+      static:
+        - http://openemr.openemr.svc/meta/health/livez
+      labels:
+        app: openemr

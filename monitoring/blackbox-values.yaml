@@ -1,0 +1,75 @@
+# Blackbox exporter (step 2d): probes URLs FROM OUTSIDE the app, like a user would, and turns the result
+# into metrics (probe_success, probe_duration_seconds, probe_http_status_code...).
+# Chart: oci://ghcr.io/prometheus-community/charts/prometheus-blackbox-exporter 12.2.0 (app v0.30.0)
+#   helm show values oci://ghcr.io/prometheus-community/charts/prometheus-blackbox-exporter --version 12.2.0
+# This chart only runs the exporter + its module config. WHAT to probe is declared by Probe objects
+# (monitoring/targets/openemr-probe.yaml), which the Prometheus Operator turns into scrape config:
+#   Prometheus -> GET blackbox:9115/probe?module=<module>&target=<url> -> blackbox calls <url> -> metrics
+
+fullnameOverride: blackbox       # Deployment/Service "blackbox" (default "<release>-prometheus-blackbox-exporter")
+
+kind: Deployment                 # default
+replicas: 1                      # default
+
+image:
+  registry: quay.io              # default
+  repository: prometheus/blackbox-exporter   # default
+  tag: v0.30.0                   # default "" = chart appVersion (v0.30.0); pinned so a chart bump does not change it silently
+
+# Modules = named probe recipes. A Probe object picks one by name ("module:").
+config:
+  modules:
+    http_2xx:                    # chart default module, kept for ad-hoc tests
+      prober: http
+      timeout: 5s
+      http:
+        follow_redirects: true
+        preferred_ip_protocol: "ip4"
+        valid_http_versions: ["HTTP/1.1", "HTTP/2.0"]
+
+    # OpenEMR /meta/health/readyz ALWAYS answers HTTP 200 (step 1d), even when the DB is down;
+    # the real state is in the JSON body: {"status":"ready","checks":{...,"database":true,...}}.
+    # So a status-code check is not enough: the probe also fails if the body does not match
+    # EVERY regexp below.
+    openemr_ready:
+      prober: http
+      timeout: 5s                # default: scrape timeout of the Probe minus 0.5 s
+      http:
+        method: GET              # default
+        valid_status_codes: [200]          # default [] = any 2xx
+        preferred_ip_protocol: "ip4"       # default ip6 (cluster is IPv4 only)
+        follow_redirects: false            # default true; health endpoints must answer directly
+        fail_if_body_not_matches_regexp:
+          - '"status":"ready"'
+          - '"database":true'
+
+    # /meta/health/livez = PHP/Apache alive, no DB check: {"status":"alive"}.
+    # live OK + ready FAIL  => app is up but the DB (or sessions, disk...) is broken.
+    openemr_live:
+      prober: http
+      timeout: 5s
+      http:
+        valid_status_codes: [200]
+        preferred_ip_protocol: "ip4"
+        follow_redirects: false
+        fail_if_body_not_matches_regexp:
+          - '"status":"alive"'
+
+# On master like the rest of monitoring: keeps probing while a worker is down (that is the point).
+nodeSelector:
+  node-role.kubernetes.io/control-plane: "true"   # default {}
+
+resources:                       # default {}
+  requests: {cpu: 10m, memory: 32Mi}
+  limits: {cpu: 100m, memory: 64Mi}
+
+# Scrape the exporter's own /metrics (blackbox_exporter_config_last_reload_successful, ...).
+# This is NOT the probing; the probes are the Probe objects.
+serviceMonitor:
+  enabled: false                 # default: no ServiceMonitor per target (we use Probe objects instead)
+  selfMonitor:
+    enabled: true                # default false
+    interval: 30s                # default
+
+probe:
+  enabled: false                 # default: the chart could also render Probe objects; we write them by hand

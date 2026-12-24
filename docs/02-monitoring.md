@@ -37,8 +37,8 @@ flowchart LR
 |---|---|
 | 2a | Chuẩn bị cluster: mở metrics của control plane RKE2 |
 | 2b | Đọc chart, viết `monitoring/kps-values.yaml`, cài kube-prometheus-stack |
-| **2c** | Khám phá: trang Targets, PromQL cơ bản, dashboard có sẵn |
-| 2d | Giám sát app: MariaDB, CNPG, Longhorn, OpenEMR (blackbox `Probe`) |
+| 2c | Khám phá: trang Targets, PromQL cơ bản, dashboard có sẵn |
+| **2d** | Giám sát app: MariaDB, CNPG, Longhorn, OpenEMR (blackbox `Probe`) |
 | 2e | Cảnh báo: `PrometheusRule` + Alertmanager gửi Slack |
 | 2f | Dashboard as code + chạy lại bài 4 của 1e, xem đồ thị và cảnh báo |
 
@@ -54,6 +54,8 @@ flowchart LR
 | Grafana | 13.4.0 (subchart `grafana` 15.5.0) |
 | kube-state-metrics | v2.21.0 (subchart 9.2.0) |
 | node-exporter | v1.13.1 (subchart `prometheus-node-exporter` 6.0.1) |
+| Chart `prometheus-blackbox-exporter` | 12.2.0 (blackbox exporter v0.30.0), bước 2d |
+| mysqld-exporter | v0.15.1 (do mariadb-operator 26.10.2 chạy), bước 2d |
 
 ---
 
@@ -1023,18 +1025,24 @@ kubectl -n monitoring get pod -l app.kubernetes.io/name=grafana \
 - Lệnh cuối in resources của đúng container sidecar: phải thấy `"cpu":"300m"` ở limits.
 - Port-forward Grafana sẽ đứt (pod cũ bị xoá) → chạy lại lệnh port-forward 13000.
 
-**Kiểm tra:** chờ ~10 phút, chạy lại câu PromQL đo throttle ở trên: `grafana-sc-dashboard` về gần 0. Alert chuyển
-`inactive` (sau tối đa ~15 phút) và biến khỏi Alertmanager.
+**Kiểm tra:** chờ ~10 phút, chạy lại câu PromQL đo throttle ở trên nhưng gom theo cả `pod`
+(`sum by (pod, container)`):
+- Bẫy: nếu chỉ `sum by (container)`, trong 5 phút đầu cửa sổ `rate(...[5m])` vẫn chứa số liệu của pod **cũ** →
+  kết quả trông như chưa sửa được (đo 09:40: 0.78). Gom thêm `pod` mới thấy pod mới riêng.
+- Kỳ vọng: `grafana-sc-dashboard` xuống **dưới 0.25** (ngưỡng của alert), không nhất thiết về 0: sidecar ngủ gần
+  hết thời gian nên trong 5 phút chỉ có ~20 chu kỳ CFS, bị bóp 3-4 chu kỳ lúc khởi động là tỉ lệ đã ~0.2.
+- Alert `CPUThrottlingHigh` biến mất khi series của pod cũ hết hạn (vài phút sau khi pod cũ bị xoá); không còn
+  dòng nào trong `ALERTS{alertname="CPUThrottlingHigh"}`.
 
 ### Kết quả
 
 | Hạng mục | Kết quả |
 |---|---|
-| Đã xem Target health / Service discovery / TSDB status | |
-| Câu PromQL tự viết thêm (ghi lại 1-2 câu) | |
-| Dashboard thấy hữu ích nhất | |
-| Throttle sidecar trước → sau | 0.5 → |
-| `CPUThrottlingHigh` hết firing lúc | |
+| Đã xem Target health / Service discovery / TSDB status | Có. 28/28 target up. Service discovery: nhãn `__meta_*` bị bỏ sau relabel. TSDB: ~90k series, nhiều nhất `apiserver_request_duration_seconds_bucket` |
+| Câu PromQL tự viết thêm (ghi lại 1-2 câu) | `sort_desc(sum by (pod) (container_memory_working_set_bytes{namespace="monitoring",container!=""}) / 1024 / 1024)` → Grafana 537 MiB (3 container), Prometheus 497 MiB, còn lại < 31 MiB. `kube_pod_container_status_restarts_total{namespace="mariadb"}` → 0 cho cả 3 pod (đếm theo pod hiện tại, pod tạo lại thì về 0) |
+| Dashboard thấy hữu ích nhất | `Kubernetes / Compute Resources / Node (Pods)`: thấy pod nào đặt chỗ CPU/RAM nhiều nhất trên master. `Node Exporter / Nodes`: CPU, RAM, đĩa, mạng từng máy |
+| Throttle sidecar trước → sau | 0.5 → 0.19 (pod mới, đo 09:46; dưới ngưỡng 0.25) |
+| `CPUThrottlingHigh` hết firing lúc | ~09:45 (upgrade 09:35, revision 2) |
 
 ### Commit
 
@@ -1042,5 +1050,367 @@ kubectl -n monitoring get pod -l app.kubernetes.io/name=grafana \
 cd ~/hospital-platform
 git add monitoring/kps-values.yaml docs/02-monitoring.md
 git commit -m "Explore Prometheus and fix sidecar throttling"
+git push
+```
+
+---
+
+## 2d. Giám sát app: MariaDB, PostgreSQL, Longhorn, OpenEMR
+
+Mục tiêu: tới cuối 2c, Prometheus mới thấy **Kubernetes** (node, pod, control plane), chưa biết gì về bên trong
+database hay app. 2d thêm 4 nguồn metrics. Mỗi nguồn dùng **một cách khai báo khác nhau** để học đủ các kiểu:
+
+| Nguồn | Metrics lấy từ đâu | Object khai báo cho Prometheus | Ai tạo object |
+|---|---|---|---|
+| Longhorn | `longhorn-manager` có sẵn `/metrics` cổng 9500 (1 pod/node) | `ServiceMonitor` | Mình viết (`monitoring/targets/longhorn-servicemonitor.yaml`) |
+| PostgreSQL (CNPG) | Mỗi pod `pg-N` có sẵn exporter cổng 9187 | `PodMonitor` | Mình viết (`monitoring/targets/cnpg-podmonitor.yaml`) |
+| MariaDB | Chưa có → bật `metrics` trong `database/cluster-values.yaml`, operator chạy `mysqld-exporter` | `ServiceMonitor` | **Operator tự tạo** |
+| OpenEMR | App không có `/metrics` → **blackbox exporter** gọi `/meta/health/*` từ bên ngoài | `Probe` | Mình viết (`monitoring/targets/openemr-probe.yaml`) |
+
+```mermaid
+flowchart LR
+    P[Prometheus<br/>trên master]
+    subgraph longhorn-system
+        LM[longhorn-manager x3<br/>:9500/metrics]
+    end
+    subgraph databases
+        PG[pg-1, pg-2, pg-3<br/>:9187/metrics]
+    end
+    subgraph mariadb
+        EX[mariadb-metrics<br/>mysqld-exporter :9104]
+        M[mariadb-0, -1, -2<br/>:3306]
+    end
+    subgraph monitoring
+        BB[blackbox :9115]
+    end
+    subgraph openemr
+        OE[Service openemr :80<br/>/meta/health/readyz, livez]
+    end
+    P -- ServiceMonitor longhorn --> LM
+    P -- PodMonitor pg --> PG
+    P -- "ServiceMonitor mariadb-metrics<br/>/probe?target=mariadb-N" --> EX
+    EX -- SQL: SHOW STATUS... --> M
+    P -- "Probe openemr-ready/live<br/>/probe?target=URL" --> BB
+    BB -- HTTP GET --> OE
+```
+
+**Exporter "multi-target"** (MariaDB và blackbox dùng chung ý tưởng): chỉ **1** pod exporter. Prometheus gọi
+`/probe?target=<đích>`, exporter đi hỏi đích đó rồi trả metrics về. Nhờ vậy không phải gắn sidecar vào từng pod
+database (gắn sidecar = sửa pod = restart database).
+
+### Các quyết định
+
+| # | Quyết định | Vì sao |
+|---|---|---|
+| 1 | ServiceMonitor/PodMonitor/Probe tự viết, đặt ở ns `monitoring`, dùng `namespaceSelector` trỏ sang ns của app | Mọi target của cluster nằm 1 chỗ (`monitoring/targets/`), `kubectl -n monitoring get servicemonitor,podmonitor,probe` là thấy hết. Không phải `helm upgrade` chart Longhorn/CNPG đang chạy (repo devops-lab) |
+| 2 | MariaDB: bật bằng `spec.metrics` của operator, không tự viết | Operator biết pod nào là primary, tự thêm/bớt endpoint khi switchover/scale, tự tạo user DB riêng quyền tối thiểu. Exporter là **Deployment riêng** → **pod MariaDB không restart** (đã đọc mã nguồn 26.10.2: phần tạo StatefulSet/pod không đụng tới `metrics`) |
+| 3 | `mysqld-exporter` và blackbox chạy trên **master** | Giống phần còn lại của monitoring (2b): vẫn chạy khi tắt worker để test. Exporter nằm trên worker vừa tắt thì mất luôn số liệu đúng lúc cần |
+| 4 | Probe OpenEMR kiểm tra **nội dung** JSON, không chỉ mã HTTP | `/meta/health/readyz` **luôn trả HTTP 200** kể cả khi DB chết (đã gặp ở 1d). Phải bắt buộc body có `"status":"ready"` và `"database":true` |
+| 5 | Probe gọi qua **Service** `openemr.openemr.svc` | Giống đường đi của người dùng: pod chết/được tạo lại ở node khác vẫn đo đúng. Service không còn pod Ready → kết nối lỗi → `probe_success 0` |
+| 6 | 2 Probe: `openemr-ready` (app + DB) và `openemr-live` (chỉ PHP/Apache) | live OK + ready lỗi = app sống nhưng DB hỏng → biết ngay lỗi ở đâu (giống `live=`/`db=` của watcher 1e) |
+| 7 | Probe chạy mỗi **15 s** (mặc định 30 s) | Thấy rõ gián đoạn ngắn khi chạy lại bài test HA (2f) |
+| 8 | Longhorn: mở NetworkPolicy cổng 9500 **chỉ** cho pod Prometheus (sửa values chart Longhorn ở repo devops-lab) | Chart 1.13 tự tạo policy chặn mọi nguồn ngoài Longhorn, kể cả Prometheus (mục 1.1) |
+| 9 | Chưa thêm alert/dashboard | Alert ở 2e, dashboard ở 2f. Chart CNPG có sẵn `prometheusRule`, để 2e cân nhắc |
+
+**Tài nguyên thêm** (đều trên master): `mysqld-exporter` 10m/32Mi, blackbox 10m/32Mi → request master
+~1375m → ~1395m. Series thêm ước tính vài nghìn (CNPG ~480 dòng metrics/pod, Longhorn ~2700 dòng/pod master),
+nhỏ so với ~90k hiện có.
+
+### 0. Chuẩn bị
+
+**0.1.** Bảng kết quả 2c đã điền nhưng chưa commit: nằm chung file `docs/02-monitoring.md` với mục 2d nên
+commit chung ở cuối 2d.
+
+**0.2. Cluster khoẻ:**
+```bash
+kubectl get nodes
+kubectl get mariadb -n mariadb
+kubectl get cluster -n databases
+kubectl -n openemr get pod
+```
+Cần: 3 node `Ready`; MariaDB `Running`; cluster `pg` "Cluster in healthy state" 3/3; OpenEMR `1/1`.
+
+**0.3. Mở Prometheus** (giữ chạy ở 1 terminal riêng, như 2c):
+```bash
+kubectl -n monitoring port-forward svc/kps-prometheus 19090:9090
+```
+
+### 1. Longhorn: `ServiceMonitor`
+
+Đọc file `monitoring/targets/longhorn-servicemonitor.yaml`. Chuỗi Prometheus đi theo:
+`ServiceMonitor` → chọn Service có nhãn `app: longhorn-manager` trong ns `longhorn-system` (= `longhorn-backend`)
+→ lấy **danh sách pod** sau Service (EndpointSlice) → scrape **từng pod** ở cổng tên `manager` (9500).
+Prometheus không gọi ClusterIP của Service (gọi ClusterIP thì mỗi lần trúng ngẫu nhiên 1 pod).
+
+Xem trước Service và pod phía sau:
+```bash
+kubectl -n longhorn-system get svc longhorn-backend --show-labels
+kubectl -n longhorn-system get endpointslices -l kubernetes.io/service-name=longhorn-backend \
+  -o jsonpath='{range .items[*].endpoints[*]}{.addresses[0]} {.nodeName}{"\n"}{end}'
+```
+- `endpointslices`: danh sách IP pod mà Service đang trỏ tới; `-l kubernetes.io/service-name=...` lọc đúng
+  Service này. Phải thấy 3 dòng, mỗi node 1 pod.
+
+**1.1. Mở NetworkPolicy cho Prometheus.** Chart Longhorn 1.13 **luôn** tạo NetworkPolicy cho các pod nội bộ
+(`networkPolicies.restrictInternalTraffic: true` là mặc định, không phụ thuộc `networkPolicies.enabled: false`):
+```bash
+kubectl get networkpolicy -n longhorn-system
+kubectl -n longhorn-system get networkpolicy longhorn-manager -o yaml | sed -n '/^spec:/,$p'
+```
+- **NetworkPolicy**: luật tường lửa cho pod. Pod bị 1 policy `Ingress` chọn thì **chỉ** nhận kết nối từ nguồn được
+  liệt kê; mọi nguồn khác bị **bỏ gói tin** (không báo lỗi) → bên gọi chờ tới timeout. CNI Canal (Calico) thực thi.
+- Policy `longhorn-manager` chỉ liệt kê pod của Longhorn (manager, UI, CSI...) → Prometheus (ns `monitoring`)
+  gọi `:9500/metrics` bị bỏ gói tin. Nếu áp ServiceMonitor mà chưa mở: Target health hiện **0/3 up**, lỗi
+  `Get "http://10.42.x.x:9500/metrics": context deadline exceeded` (chờ hết `scrapeTimeout` 10 s).
+- Gọi thử qua API server (`kubectl get --raw .../pods/<manager>:9500/proxy/metrics`) vẫn được với manager **trên
+  master** (Calico luôn cho node gọi pod trên chính node đó) nhưng treo với manager trên worker → dễ tưởng lỗi của
+  Longhorn trên worker. Đo bằng pod khác trên worker (node-exporter) trả lời bình thường → loại trừ lỗi mạng.
+
+Chart có sẵn ô để mở đúng chỗ: `networkPolicies.metricsScrapeSources`. Đã thêm vào values Longhorn (repo
+devops-lab, `task_week2/longhorn/values.yaml`): chỉ pod có nhãn `app.kubernetes.io/name: prometheus` **trong** ns
+`monitoring` được vào cổng 9500 (namespaceSelector + podSelector trong **cùng 1 mục** = phải khớp cả 2; viết thành
+2 mục riêng thì mọi pod trong ns monitoring, hoặc mọi pod tên prometheus ở bất kỳ ns nào, đều vào được. Cổng 9500
+còn là REST API của Longhorn nên mở càng hẹp càng tốt).
+
+```bash
+cd ~/devops-tma/task_week2/longhorn
+git diff values.yaml
+helm upgrade longhorn longhorn/longhorn -n longhorn-system --version 1.13.0 -f values.yaml
+kubectl -n longhorn-system get networkpolicy longhorn-manager -o yaml | grep -A12 'kubernetes.io/metadata.name: monitoring'
+kubectl -n longhorn-system get pod -l app=longhorn-manager
+```
+- Bản render mới so với cũ chỉ khác NetworkPolicy này (đã kiểm tra bằng `helm template` + `diff`) → pod Longhorn
+  **không** restart (cột AGE giữ nguyên). Volume không bị ảnh hưởng.
+
+**1.2. Áp ServiceMonitor:**
+```bash
+cd ~/hospital-platform
+kubectl apply -f monitoring/targets/longhorn-servicemonitor.yaml
+kubectl -n monitoring get servicemonitor longhorn
+```
+Operator nhận object mới → sinh lại cấu hình Prometheus → Prometheus tự nạp lại (không restart), mất ~1 phút.
+
+**Kiểm tra trên UI:** Status → Target health → tìm `serviceMonitor/monitoring/longhorn/0`: **3/3 up** (cột Last
+scrape: thời gian scrape < 1 s).
+
+**PromQL** (gõ ở trang Query):
+
+| Câu hỏi | PromQL | Kỳ vọng |
+|---|---|---|
+| 3 target sống? | `up{job="longhorn-backend"}` | 3 dòng giá trị 1. `job` = tên Service vì `jobLabel` để trống |
+| Trạng thái từng volume | `longhorn_volume_robustness == 1` | Mỗi volume 1 dòng, nhãn `state="healthy"`. Metric này có 1 series cho **mỗi trạng thái** (healthy/degraded/faulted/unknown), trạng thái hiện tại = 1, còn lại = 0 → `== 1` để chỉ giữ trạng thái hiện tại |
+| Volume nào không khoẻ? | `longhorn_volume_robustness{state!="healthy"} == 1` | Chỉ còn `odoo-data` với `state="unknown"` (volume detached vì Odoo scale 0, không phải hỏng). Đây sẽ là gốc của alert ở 2e, khi đó phải loại `unknown` |
+| Đĩa Longhorn còn cấp được bao nhiêu GiB/node | `(longhorn_node_storage_capacity_bytes - longhorn_node_storage_reservation_bytes - longhorn_node_storage_scheduled_bytes) / 1024^3` | master ~16 (khớp kết quả 2b, công thức `max - reserved - scheduled`) |
+| 5 volume dùng đĩa thật nhiều nhất (MiB) | `topk(5, max by (pvc) (longhorn_volume_actual_size_bytes)) / 1024^2` | `max by (pvc)`: mỗi bản sao báo 1 dòng (volume 3 bản sao = 3 dòng), lấy lớn nhất |
+
+**Bẫy:**
+- Mỗi `longhorn-manager` chỉ báo những gì **trên node của nó**: volume đang gắn (attached) ở node đó, đĩa của node
+  đó. Chỉ scrape 1 pod (ví dụ gọi qua ClusterIP) sẽ thiếu số liệu của 2 node kia.
+- Volume **detached** (ví dụ `odoo-data` khi Odoo scale 0) vẫn có series nhưng `state="unknown"`: Longhorn chỉ biết
+  độ khoẻ khi volume đang gắn (engine chạy). `count(longhorn_volume_robustness == 1)` = 12 (11 healthy + 1 unknown).
+  Alert "volume không khoẻ" viết `state!="healthy"` sẽ báo nhầm volume detached → ở 2e dùng `state=~"degraded|faulted"`.
+
+### 2. PostgreSQL: `PodMonitor`
+
+CNPG đã chạy sẵn exporter trong mỗi pod (cổng tên `metrics` 9187), chỉ thiếu khai báo cho Prometheus.
+Xem trước metrics thô của 1 pod (đi qua API server như 2c):
+```bash
+kubectl -n databases get pod pg-1 -o jsonpath='{range .spec.containers[*].ports[*]}{.name} {.containerPort}{"\n"}{end}'
+kubectl get --raw /api/v1/namespaces/databases/pods/pg-1:9187/proxy/metrics | grep -E '^cnpg_collector_up|^cnpg_pg_replication_lag'
+```
+
+Đọc `monitoring/targets/cnpg-podmonitor.yaml`: **PodMonitor chọn thẳng pod** theo nhãn (`cnpg.io/cluster: pg`,
+`cnpg.io/podRole: instance`), không qua Service. Dùng PodMonitor vì không có Service nào của CNPG mở cổng 9187
+cho cả 3 pod (`pg-rw`/`pg-ro`/`pg-r` chỉ có 5432).
+
+Áp:
+```bash
+kubectl apply -f monitoring/targets/cnpg-podmonitor.yaml
+kubectl -n monitoring get podmonitor pg
+```
+**UI:** Target health → `podMonitor/monitoring/pg/0`: **3/3 up**.
+
+| Câu hỏi | PromQL | Kỳ vọng |
+|---|---|---|
+| Exporter của 3 pod chạy? | `cnpg_collector_up` | 3 dòng giá trị 1, nhãn `cluster="pg"`. `job` của PodMonitor = `monitoring/pg` (`<namespace>/<tên>`) |
+| Pod nào là primary? | `cnpg_pg_replication_in_recovery == 0` | 1 dòng, nhãn `pod` = primary. So với `kubectl -n databases get pod -l cnpg.io/instanceRole=primary` |
+| Replica trễ bao nhiêu giây? | `max by (pod) (cnpg_pg_replication_lag)` | ~0 (lab ít ghi). Primary luôn 0 |
+| Primary có mấy replica đang stream? | `cnpg_pg_replication_streaming_replicas` | Primary = 2, replica = 0 |
+| Dung lượng từng database (MiB) | `max by (datname) (cnpg_pg_database_size_bytes) / 1024^2` | `odoo` ~56, `fineract_default` ~26, các DB khác ~8. Mỗi pod báo 1 bản → `max by` |
+| Ai đang kết nối? | `sum by (datname, usename) (cnpg_backends_total)` | Có cả `cnpg_metrics_exporter` (chính exporter đang hỏi DB) |
+
+### 3. MariaDB: bật metrics qua operator
+
+Đọc khối `metrics:` trong `database/cluster-values.yaml` (chú thích đầu khối liệt kê những gì operator sẽ tạo).
+So với cấu hình đang chạy chỉ khác khối này:
+```bash
+cd ~/hospital-platform
+git diff database/cluster-values.yaml
+```
+
+**3.1. Áp** (đây là lệnh `helm upgrade` đã dùng ở 1e):
+```bash
+helm upgrade mariadb mariadb-operator/mariadb-cluster --version 26.10.2 -n mariadb \
+  -f database/cluster-values.yaml
+kubectl get mariadb -n mariadb -w            # chờ READY True, STATUS Running rồi Ctrl+C
+```
+
+**3.2. Pod MariaDB không bị restart:**
+```bash
+kubectl -n mariadb get pod -l app.kubernetes.io/name=mariadb -o wide
+```
+Cột `RESTARTS` và `AGE` của `mariadb-0..2` giữ nguyên như trước khi upgrade.
+
+**3.3. Những gì operator vừa tạo:**
+```bash
+kubectl -n mariadb get deploy,svc,servicemonitor | grep metrics
+kubectl -n mariadb get pod -o wide | grep metrics
+kubectl -n mariadb get users.k8s.mariadb.com,grants.k8s.mariadb.com | grep metrics
+kubectl -n mariadb get secret | grep metrics
+```
+- Deployment/Service/ServiceMonitor `mariadb-metrics`; pod exporter nằm trên `rke2-master`.
+- `User`/`Grant`: object của operator; operator chạy `CREATE USER mariadb-metrics` + `GRANT` trong MariaDB.
+  Quyền chỉ đọc: `SELECT, PROCESS, REPLICATION CLIENT, REPLICA MONITOR, SLAVE MONITOR`, tối đa 3 kết nối.
+- Mật khẩu user nằm trong Secret do operator sinh, không ai phải gõ.
+
+Xem ServiceMonitor operator viết ra, để thấy kiểu multi-target:
+```bash
+kubectl -n mariadb get servicemonitor mariadb-metrics -o yaml | grep -E 'path:|target:|- mariadb|replacement:|targetLabel:'
+```
+- 3 endpoint (mỗi pod 1), cùng `path: /probe`, khác `params.target` (`mariadb-N.mariadb-internal...:3306`).
+- `relabelings` gắn nhãn `role` = `primary`/`replica`; `metricRelabelings` đổi nhãn `instance` thành tên miền của
+  pod và `target` thành tên pod (`mariadb-0`). Khi switchover, operator sửa lại `role` trong object này.
+
+**UI:** Target health → `serviceMonitor/mariadb/mariadb-metrics/0`, `/1`, `/2`: mỗi cái **1/1 up**.
+
+| Câu hỏi | PromQL | Kỳ vọng |
+|---|---|---|
+| Exporter kết nối được 3 pod? | `mysql_up` | 3 dòng giá trị 1. **Lưu ý:** `up` = Prometheus gọi được exporter; `mysql_up` = exporter đăng nhập được MariaDB. DB chết thì `up` vẫn 1, `mysql_up` = 0 |
+| Pod nào là primary? | `mysql_global_variables_read_only == 0` | 1 dòng. Replica có `read_only = 1`. So với nhãn `role` và `kubectl get mariadb -n mariadb` (cột PRIMARY) |
+| Replication chạy? | `mysql_slave_status_slave_io_running` và `mysql_slave_status_slave_sql_running` | 2 dòng mỗi câu (chỉ replica có), giá trị 1 |
+| Replica trễ bao nhiêu giây? | `mysql_slave_status_seconds_behind_master` | 0 |
+| Số truy vấn/giây | `sum by (target) (rate(mysql_global_status_queries[5m]))` | Primary cao nhất (OpenEMR + operator) |
+| Số kết nối đang mở | `mysql_global_status_threads_connected` | |
+
+**Bẫy:** primary **không có** series `mysql_slave_status_*` (không chép từ ai). Alert kiểu
+`mysql_slave_status_slave_io_running == 0` không bao giờ thấy "thiếu replica": replica chết thì series biến mất chứ
+không thành 0. Ở 2e sẽ dùng `mysql_up` + `count(...)` để bắt trường hợp này.
+
+### 4. OpenEMR: blackbox exporter + `Probe`
+
+**4.1. Đọc chart** (giống 2b):
+```bash
+helm show chart oci://ghcr.io/prometheus-community/charts/prometheus-blackbox-exporter --version 12.2.0
+helm show values oci://ghcr.io/prometheus-community/charts/prometheus-blackbox-exporter --version 12.2.0 | less
+```
+Đọc `monitoring/blackbox-values.yaml`. Chính là **module**: công thức kiểm tra có tên. Module `openemr_ready` =
+HTTP GET, bắt buộc mã 200 **và** body khớp cả 2 regex `"status":"ready"`, `"database":true`.
+
+**4.2. Cài:**
+```bash
+cd ~/hospital-platform
+helm install blackbox oci://ghcr.io/prometheus-community/charts/prometheus-blackbox-exporter --version 12.2.0 \
+  -n monitoring -f monitoring/blackbox-values.yaml
+kubectl -n monitoring get pod -l app.kubernetes.io/instance=blackbox -o wide
+```
+Pod `blackbox-...` `1/1 Running` trên `rke2-master`.
+
+**4.3. Tự gọi thử blackbox** trước khi giao cho Prometheus. Đây chính là request Prometheus sẽ gửi:
+```bash
+kubectl get --raw "/api/v1/namespaces/monitoring/services/blackbox:9115/proxy/probe?module=openemr_ready&target=http://openemr.openemr.svc/meta/health/readyz" \
+  | grep -E '^probe_(success|http_status_code|duration_seconds) '
+```
+- Đặt URL trong dấu `"` vì có `&` (không có `"` thì shell hiểu `&` là chạy nền).
+- Kỳ vọng: `probe_success 1`, `probe_http_status_code 200`.
+
+Thử 1 lần **hỏng có chủ đích**, dùng module `openemr_ready` cho URL `livez` (body không có `"ready"`) và thêm
+`debug=true` để xem blackbox giải thích:
+```bash
+kubectl get --raw "/api/v1/namespaces/monitoring/services/blackbox:9115/proxy/probe?module=openemr_ready&target=http://openemr.openemr.svc/meta/health/livez&debug=true" \
+  | grep -iE 'regexp|probe_success|status code'
+```
+Kỳ vọng: dòng log `Body did not match regular expression`, `probe_success 0`, dù mã HTTP vẫn 200. Đây là lý do
+không dùng module `http_2xx` mặc định.
+
+**4.4. Áp Probe:**
+```bash
+kubectl apply -f monitoring/targets/openemr-probe.yaml
+kubectl -n monitoring get probe
+```
+**UI:** Target health → `probe/monitoring/openemr-ready` và `openemr-live`: mỗi cái 1/1 up. Cột Endpoint hiện
+`http://blackbox.monitoring.svc:9115/probe?module=...&target=...`: Prometheus gọi blackbox, không gọi OpenEMR.
+
+| Câu hỏi | PromQL | Kỳ vọng |
+|---|---|---|
+| OpenEMR sống + DB OK? | `probe_success{app="openemr"}` | 2 dòng (`job` = `openemr-ready`, `openemr-live`), giá trị 1 |
+| Trả lời mất bao lâu? | `probe_duration_seconds{app="openemr"}` | Vài chục ms (đo 24/12: readyz 36 ms, livez 6 ms) |
+| Mã HTTP | `probe_http_status_code{app="openemr"}` | 200 |
+| `up` khác `probe_success` | `up{job=~"openemr-.*"}` | `up` = Prometheus gọi được **blackbox**. OpenEMR chết thì `up` vẫn 1, chỉ `probe_success` = 0 |
+
+**4.5. Thử OpenEMR ngừng (tuỳ chọn, mất OpenEMR ~2 phút):**
+```bash
+date -u +%T; kubectl -n openemr scale deployment openemr --replicas 0
+# chờ ~1 phút, xem probe_success ở trang Query (Graph, khoảng 15m)
+date -u +%T; kubectl -n openemr scale deployment openemr --replicas 1
+kubectl -n openemr rollout status deployment openemr
+```
+- `scale --replicas 0`: xoá pod nhưng giữ Deployment/PVC; `--replicas 1` tạo lại pod.
+- Kỳ vọng: cả 2 probe về 0 trong ≤ 15 s sau khi pod bị xoá (lần probe kế tiếp), lên lại 1 khi pod Ready.
+  Ghi lại 2 mốc giờ vào bảng kết quả. Port-forward vào OpenEMR (nếu đang mở) sẽ chết, chạy lại.
+
+### 5. Tổng kết
+
+Đếm target theo job, xem lần nữa không còn target nào down:
+```bash
+kubectl get --raw '/api/v1/namespaces/monitoring/services/kps-prometheus:9090/proxy/api/v1/targets?state=active' \
+  | jq -r '.data.activeTargets[] | "\(.health) \(.labels.job)"' | sort | uniq -c
+```
+Kỳ vọng: 28 target cũ + Longhorn 3 + pg 3 + MariaDB 3 + 2 probe + blackbox tự giám sát 1 = **40**, tất cả `up`.
+
+Số series sau khi thêm (so với ~90k ở 2b), trang Query: `prometheus_tsdb_head_series`.
+
+Tài nguyên trên master:
+```bash
+kubectl describe node rke2-master | grep -A8 'Allocated resources'
+```
+
+### Kết quả (24/12)
+
+| Hạng mục | Kết quả |
+|---|---|
+| Target mới (Longhorn / pg / MariaDB / probe) | Longhorn 3 (lần đầu 0/3 do NetworkPolicy, mục 1.1 → 3/3 sau `helm upgrade longhorn` revision 5), pg 3, MariaDB 3, probe 2, blackbox 1 |
+| Tổng target up | **40/40** |
+| Primary MariaDB theo `read_only == 0` / theo operator | `mariadb-0` / `mariadb-0` (nhãn `role="primary"` cũng khớp). 2 replica: IO running 1, trễ 0 s, `master_host` = mariadb-0 |
+| Primary pg theo `in_recovery == 0` / theo `kubectl` | `pg-2` / `pg-2`; `streaming_replicas` = 2. DB lớn nhất `odoo` 57 MiB, `fineract_default` 26 MiB |
+| Pod MariaDB có restart khi bật metrics không | Không (helm revision 6 lúc 04:13; RESTARTS 0, AGE giữ nguyên). Exporter `mariadb-metrics` 1 pod trên master |
+| Thử OpenEMR ngừng: `probe_success` về 0 lúc / lên lại 1 lúc | live 0 lúc 04:42:35, ready 04:42:50 → pod mới tạo 04:51:01, Ready 04:51:23 → live 1 lúc 04:51:35, ready 04:51:50 (≤ 1 chu kỳ probe 15 s mỗi chiều) |
+| Series trước → sau | ~90k → ~103k |
+| CPU request master | 1375m → 1395m (69%); RAM request 5176Mi (66%) |
+
+### Gỡ (nếu cần)
+
+```bash
+kubectl delete -f monitoring/targets/
+helm uninstall blackbox -n monitoring
+# MariaDB: đặt metrics.enabled: false rồi helm upgrade. ServiceMonitor do operator tạo
+# KHÔNG tự xoá khi tắt metrics (tài liệu operator) → xoá tay:
+kubectl -n mariadb delete servicemonitor mariadb-metrics
+```
+
+### Commit
+
+Repo devops-lab (values Longhorn, mục 1.1):
+```bash
+cd ~/devops-tma
+git add task_week2/longhorn/values.yaml
+git commit -m "Allow Prometheus to scrape Longhorn metrics"
+git push
+```
+
+Repo hospital-platform:
+```bash
+cd ~/hospital-platform
+git add database/cluster-values.yaml monitoring/blackbox-values.yaml monitoring/targets/ README.md docs/02-monitoring.md
+git commit -m "Add DB, storage and OpenEMR scrape targets"   # gồm cả bảng kết quả 2c
 git push
 ```

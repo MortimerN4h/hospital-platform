@@ -1,0 +1,24 @@
+# Step 2d: scrape the PostgreSQL cluster "pg" (CloudNativePG, namespace databases).
+# Every CNPG instance pod already runs a built-in exporter: container port "metrics" 9187 (cnpg_* metrics:
+# replication lag, backends, WAL, database size...). Nothing to install, only tell Prometheus where it is.
+# PodMonitor (not ServiceMonitor): selects PODS directly. CNPG has no Service that covers all instances
+# with a metrics port (pg-rw/pg-ro/pg-r only expose 5432).
+# CNPG >= 1.26 deprecates spec.monitoring.enablePodMonitor and recommends a PodMonitor managed by hand.
+apiVersion: monitoring.coreos.com/v1
+kind: PodMonitor
+metadata:
+  name: pg
+  namespace: monitoring
+spec:
+  namespaceSelector:
+    matchNames: [databases]          # default: only the PodMonitor's own namespace
+  selector:
+    matchLabels:
+      cnpg.io/cluster: pg            # pods of cluster "pg"
+      cnpg.io/podRole: instance      # only Postgres instances (not join/backup job pods)
+  podMetricsEndpoints:
+    - port: metrics                  # container port NAME (9187)
+      path: /metrics                 # default
+      scheme: http                   # default (CNPG monitoring.tls.enabled=false = default)
+      interval: 30s                  # default: empty = global 30s
+      scrapeTimeout: 10s             # default: empty = global 10s
