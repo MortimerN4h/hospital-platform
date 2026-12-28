@@ -33,7 +33,8 @@ hospital-platform/
     ├── kps-values.yaml    # values chart kube-prometheus-stack (bước 2b)
     ├── blackbox-values.yaml  # values chart blackbox exporter, kiểm tra OpenEMR từ bên ngoài (bước 2d)
     ├── targets/           # ServiceMonitor/PodMonitor/Probe: Longhorn, PostgreSQL, OpenEMR (bước 2d)
-    └── alerting/          # PrometheusRule (17 alert) + AlertmanagerConfig gửi Slack (bước 2e)
+    ├── alerting/          # PrometheusRule (17 alert) + AlertmanagerConfig gửi Slack (bước 2e)
+    └── dashboards/        # Dashboard Grafana dạng JSON + kustomization tạo ConfigMap (bước 2f)
 ```
 Các phase sau sẽ thêm `.github/workflows/`, `security/`, `logging/`.
 

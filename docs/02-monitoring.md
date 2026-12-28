@@ -39,8 +39,8 @@ flowchart LR
 | 2b | Đọc chart, viết `monitoring/kps-values.yaml`, cài kube-prometheus-stack |
 | 2c | Khám phá: trang Targets, PromQL cơ bản, dashboard có sẵn |
 | 2d | Giám sát app: MariaDB, CNPG, Longhorn, OpenEMR (blackbox `Probe`) |
-| **2e** | Cảnh báo: `PrometheusRule` + Alertmanager gửi Slack |
-| 2f | Dashboard as code + chạy lại bài 4 của 1e, xem đồ thị và cảnh báo |
+| 2e | Cảnh báo: `PrometheusRule` + Alertmanager gửi Slack |
+| **2f** | Dashboard as code + chạy lại bài 4 của 1e, xem đồ thị và cảnh báo |
 
 ## Phiên bản
 
@@ -1692,7 +1692,7 @@ Kỳ vọng: probe về 1 → alert về `inactive` → tin `[RESOLVED] OpenEMRD
 
 Ghi các mốc giờ vào bảng kết quả: scale 0 → firing (Prometheus) → tin Slack → scale 1 → resolved.
 
-### 8. Thử thêm các rule khác
+### 8. Thử thêm các rule khác (tuỳ chọn; đã chạy 8a)
 
 Mỗi bài: gây lỗi → chờ (cột "Chờ" = `for` + chu kỳ tính rule) → xem tin Slack → khôi phục → tin RESOLVED. Làm
 **từng bài một**, khôi phục xong mới sang bài sau. Không bài nào làm mất dữ liệu. Trước khi làm, xem primary hiện tại
@@ -1783,10 +1783,8 @@ thường xong trước 2 phút → không bắn; muốn thấy phải chạy l�
 | Alert `info` có lên Slack không | Không (`CPUThrottlingHigh` info vẫn có trên UI, Slack không nhận) |
 | Thử OpenEMR: scale 0 → `OpenEMRDown` firing → tin Slack → resolved | probe 0 lúc 04:49:30 → pending 04:49:45 → firing 04:50:45 (`for` 1 m) → tin Slack đỏ; scale 1 → probe 1 lúc 04:53:00 → tin RESOLVED xanh (resolved 04:52:40) |
 | `OpenEMRNotReady` bị inhibit | Có: firing trong Prometheus 04:51:45-04:52:30 nhưng không có tin Slack. Alertmanager đếm 4 tin Slack (SlackTest + OpenEMRDown, mỗi cái firing + resolved), 0 lỗi |
-| 8a MariaDB `STOP SLAVE` | |
-| 8b Postgres fence `pg-3` | |
-| 8c Longhorn degraded | |
-| 8d Mất probe OpenEMR | |
+| 8a MariaDB `STOP SLAVE` trên `mariadb-1` | Dừng 07:36:42 → `MariaDBReplicationBroken` pending 07:36:57, firing 07:38:57 (tin vàng) → `MariaDBReplicasMissing` firing 07:41:57 → `START SLAVE` ~07:43 → cả 2 resolved. Operator **không** tự `START SLAVE`; pod không restart; Slack tổng 8 tin, 0 lỗi |
+| 8b, 8c, 8d | Không chạy (tuỳ chọn) |
 
 ### Gỡ (nếu cần)
 
@@ -1803,5 +1801,219 @@ URL webhook lộ ra ngoài: vào trang app Slack → Incoming Webhooks → **Rev
 cd ~/hospital-platform
 git add database/cluster-values.yaml monitoring/kps-values.yaml monitoring/alerting/ README.md docs/02-monitoring.md
 git commit -m "Add alert rules and Slack notifications"
+git push
+```
+
+## 2f. Dashboard as code + chạy lại bài 4 của 1e
+
+Grafana có sẵn 29 dashboard (2c) nhưng toàn nhìn theo **K8s** (node, pod, namespace). Khi chạy bài 4 của 1e mình cần
+1 màn hình trả lời ngay: OpenEMR còn sống không, primary MariaDB/Postgres là pod nào, replica có đang chép không, volume
+nào thiếu bản sao, alert nào đang bắn. 2f viết **1 dashboard riêng** dưới dạng file JSON trong git, rồi dùng nó (cùng
+Slack ở 2e) để xem lại bài 4.
+
+**Vì sao "as code":** Grafana chạy **không có PVC** (2b). Dashboard tạo bằng tay trên UI nằm trong DB SQLite của pod →
+pod restart là mất. Dashboard nằm trong git thì: không mất, xem được lịch sử/diff, cài lại cluster là có ngay.
+
+```mermaid
+flowchart LR
+  F["monitoring/dashboards/<br/>hospital-overview.json"] -->|kubectl apply -k| CM["ConfigMap<br/>dashboard-hospital-overview<br/>nhãn grafana_dashboard=1"]
+  CM -->|WATCH| SC["sidecar grafana-sc-dashboard<br/>(container trong pod Grafana)"]
+  SC -->|ghi file| D["/tmp/dashboards/hospital-overview.json"]
+  SC -->|POST /api/admin/provisioning/dashboards/reload| G["Grafana"]
+  D --> G
+  G -->|PromQL| P["Prometheus"]
+```
+
+- **Sidecar** = container phụ trong pod Grafana (đã có từ 2b, chính là container bị throttle ở 2c). Nó theo dõi
+  (`WATCH`) mọi ConfigMap có nhãn `grafana_dashboard=1` ở **mọi namespace**, chép nội dung ra thư mục
+  `/tmp/dashboards` rồi gọi API để Grafana nạp lại. 29 dashboard có sẵn cũng đi đường này.
+- Dashboard nạp kiểu này là **provisioned**: sửa trên UI được nhưng **không Save được** (`allowUiUpdates: false`).
+  Muốn sửa: sửa trên UI → **Export → Export as JSON** → thay file trong git → `apply` → commit.
+
+### Quyết định
+
+| # | Chọn | Vì sao |
+|---|---|---|
+| 1 | Tự viết 1 dashboard, không import từ grafana.com | Dashboard cộng đồng (MySQL, CNPG, Longhorn) dùng label/biến khác (`instance`, `job` riêng) → nhiều ô trống, phải sửa; tự viết thì hiểu từng câu query, chỉ dùng metric đã có (2d), cùng ngôn ngữ với alert 2e |
+| 2 | `kustomize` `configMapGenerator` (`kubectl apply -k`) | JSON giữ nguyên là file `.json` (mở bằng editor, diff rõ), không phải nhét 1600 dòng JSON vào YAML. `kustomize` có sẵn trong `kubectl`, không cài thêm |
+| 3 | `disableNameSuffixHash: true` | Mặc định kustomize thêm đuôi hash vào tên (`dashboard-...-7k2f9`) mỗi khi nội dung đổi → `apply` tạo ConfigMap **mới**, cái cũ ở lại → Grafana thấy 2 dashboard cùng `uid` |
+| 4 | Datasource ghi cứng `uid: prometheus` | Chart kps tạo datasource Prometheus với `uid: prometheus` cố định (xem ConfigMap `kps-grafana-datasource`). Không cần biến `$datasource` vì chỉ có 1 Prometheus |
+| 5 | `uid: hospital-overview` cố định | URL ổn định: `/d/hospital-overview`. Không có `uid` thì Grafana tự sinh, mỗi lần nạp lại có thể khác |
+| 6 | Annotation từ `ALERTS` | Mỗi lần alert warning/critical firing → vạch đỏ dọc trên mọi đồ thị → nhìn ngay alert bắn lúc nào so với đồ thị |
+| 7 | Chủ yếu dùng **state timeline** | Câu hỏi khi có sự cố là "trạng thái gì, từ lúc nào tới lúc nào" (UP/DOWN, PRIMARY/replica): state timeline vẽ thành dải màu theo thời gian, đọc nhanh hơn đường 0/1 |
+| 8 | Refresh 30 s, mặc định 1 giờ gần nhất | Bằng chu kỳ scrape (30 s); lúc làm bài 4 chọn 10 s + 30 phút trên UI |
+
+### Các ô (panel)
+
+| Hàng | Ô | Query (rút gọn) | Bài 4 sẽ thấy |
+|---|---|---|---|
+| Tổng quan | Alert đang firing / Node Ready / OpenEMR / Primary MariaDB | `count(ALERTS{...})`, `sum(kube_node_status_condition{condition="Ready",status="true"})`, `min(probe_success)`, `read_only == 0` | Số alert tăng, Node 3 → 2 (đỏ), OpenEMR DOWN, Primary trống `KHÔNG CÓ` rồi tên pod mới |
+| | Bảng alert đang firing | `ALERTS{alertstate="firing",severity=~"warning\|critical"}` | Danh sách giống Slack |
+| OpenEMR | Probe (state timeline), thời gian trả lời | `probe_success`, `probe_duration_seconds` | Dải đỏ DOWN dài ~6-8 phút |
+| MariaDB | Vai trò, up, luồng chép IO/SQL, độ trễ, câu lệnh/s, kết nối | `mysql_global_variables_read_only`, `mysql_up`, `mysql_slave_status_*`, `rate(mysql_global_status_questions[2m])` | PRIMARY chuyển từ pod này sang pod khác; pod trên node chết: up DOWN; replica còn lại: luồng IO dừng tới khi failover |
+| PostgreSQL | Vai trò, up, độ trễ, kết nối theo DB | `cnpg_pg_replication_in_recovery`, `cnpg_collector_up`, `cnpg_pg_replication_lag`, `cnpg_backends_total` | Nếu primary pg nằm trên node tắt: PRIMARY chuyển pod (CNPG tự failover) |
+| Longhorn | Volume theo trạng thái, bảng volume không khoẻ, dung lượng còn cấp | `longhorn_volume_robustness == 1`, `capacity - reservation - scheduled` | `degraded` tăng; volume gắn trên node chết **biến mất** khỏi đếm (manager của node đó chết) |
+| Node | Ready, CPU, RAM dùng thật | `kube_node_status_condition`, `node_cpu_seconds_total`, `node_memory_*` | Node tắt: NotReady, đường CPU/RAM **đứt** (không còn số) |
+
+Mẹo đọc query: `* on(instance) group_left(nodename) node_uname_info` = ghép thêm nhãn `nodename` (tên node) từ
+`node_uname_info` vào kết quả theo nhãn chung `instance` (IP:9100), để chú thích hiện `rke2-worker` thay vì IP. Cùng
+kiểu `on/group_left` đã gặp ở 2c.
+
+### 0. Chuẩn bị
+
+```bash
+cd ~/hospital-platform
+kubectl -n monitoring get cm -l grafana_dashboard=1 --no-headers | wc -l      # 29: dashboard có sẵn
+kubectl -n monitoring port-forward svc/kps-grafana 13000:80                    # terminal riêng; như 2b
+```
+Mở `http://localhost:13000`, đăng nhập `admin` (mật khẩu trong secret `grafana-admin`, như 2b).
+
+### 1. Xem trước
+
+```bash
+kubectl kustomize monitoring/dashboards/ | head -20
+kubectl apply -k monitoring/dashboards/ --dry-run=server
+```
+- `kubectl kustomize <thư mục>`: đọc `kustomization.yaml` trong thư mục, **in ra** YAML sẽ được tạo (không gửi lên
+  cluster). Thấy 1 ConfigMap `dashboard-hospital-overview`, ns `monitoring`, nhãn `grafana_dashboard: "1"`, khoá
+  `hospital-overview.json` chứa nguyên file JSON.
+- `kubectl apply -k`: như `apply -f` nhưng đầu vào là thư mục kustomize. `--dry-run=server`: API server kiểm tra
+  nhưng không lưu → `configmap/dashboard-hospital-overview created (server dry run)`.
+
+Đọc [`monitoring/dashboards/kustomization.yaml`](../monitoring/dashboards/kustomization.yaml) (ngắn) và lướt
+[`hospital-overview.json`](../monitoring/dashboards/hospital-overview.json): mỗi phần tử trong `panels` là 1 ô, có
+`type`, `title`, `gridPos` (vị trí: lưới 24 cột), `targets[].expr` (PromQL), `fieldConfig` (đơn vị, màu, ánh xạ
+`0 → DOWN`).
+
+### 2. Cài
+
+```bash
+kubectl apply -k monitoring/dashboards/
+kubectl -n monitoring logs deploy/kps-grafana -c grafana-sc-dashboard --tail=5
+kubectl -n monitoring get cm -l grafana_dashboard=1 --no-headers | wc -l      # 30
+```
+- Log sidecar có dòng ghi file `hospital-overview.json` và gọi reload (`/api/admin/provisioning/dashboards/reload`).
+- Trên Grafana: **Dashboards** → tìm `Hospital` (hoặc lọc tag `hospital`) → **Hospital platform / Overview**. Hoặc
+  vào thẳng `http://localhost:13000/d/hospital-overview`.
+
+Kỳ vọng (cluster khoẻ): Alert firing `0` (xanh), Node Ready `3`, OpenEMR `UP`, Primary MariaDB `mariadb-0`; hàng
+MariaDB: `mariadb-0` PRIMARY, 2 pod kia replica, luồng chép đều `Chạy`; Postgres 1 PRIMARY + 2 replica; Longhorn
+`healthy` ~11, `unknown` 1 (volume Odoo detached vì Odoo scale 0), bảng volume không khoẻ trống.
+
+**Thử tính "provisioned":** sửa tiêu đề 1 ô trên UI → **Save dashboard** → Grafana báo không lưu được dashboard
+provisioned và đề nghị export JSON. Bỏ thay đổi (**Discard**). Đây là điều mình muốn: chỉ git mới đổi được dashboard.
+
+### 3. Chuẩn bị bài 4
+
+Bài 4 làm **y như 1e**, chỉ thêm màn hình theo dõi. Lệnh đầy đủ nằm ở
+[01-deploy.md mục 1e](01-deploy.md#1e-test-ha-openemr-và-mariadb-sống-sót-qua-sự-cố-thế-nào):
+1. Chạy mục **0.2** (operator + webhook ở 2 node khác nhau), **0.3** (tạo bảng `ha_probe`), **0.4** (watcher, terminal
+   1 + 2), rồi **K1, K2, K3**: phải đúng hết trước khi tắt node.
+2. Màn hình:
+   - Grafana dashboard: góc trên phải chọn **Last 30 minutes**, refresh **10s**.
+   - Alertmanager `http://localhost:19093` (port-forward như 2b): xem alert đến, nhóm, bị inhibit.
+   - Kênh Slack.
+3. Xem node đang chạy gì (để biết sẽ mất gì):
+   ```bash
+   kubectl -n openemr get pods -o wide
+   kubectl -n mariadb get pods -o wide
+   kubectl -n databases get pods -o wide
+   ```
+   Ghi lại: node của OpenEMR (node sẽ tắt), pod MariaDB trên node đó, và **pod Postgres** trên node đó (nếu là primary
+   `pg` thì bài 4 thử luôn failover của CNPG; Odoo/Fineract đang scale 0 nên không ảnh hưởng app nào).
+
+**Nếu `kubectl logs -f` dừng với `failed to create fsnotify watcher: too many open files`:** lỗi ở **node** chứa pod
+(watcher nằm trên master), không phải ở bastion hay watcher. `logs -f` bắt kubelet theo dõi file log bằng *inotify*
+(cơ chế Linux báo "file vừa đổi"); mỗi tiến trình theo dõi cần 1 *inotify instance*, mặc định tối đa **128 mỗi user**.
+Trên master, user `root` đã dùng ~124 (mỗi container có 1 `containerd-shim` giữ 1 cái; thêm kube-prometheus-stack,
+blackbox, exporter là nhiều container hơn) → kubelet không tạo thêm được. Nâng giới hạn trên cả 3 node (có hiệu lực
+ngay, không restart gì; file trong `/etc/sysctl.d/` giữ qua reboot):
+```bash
+for ip in 172.31.0.20 172.31.8.210 172.31.30.115; do      # master, rke2-worker, rke2-worker-2
+  ssh -i ~/.ssh/devops-rke2 ubuntu@$ip \
+    'echo "fs.inotify.max_user_instances = 1024" | sudo tee /etc/sysctl.d/99-inotify.conf >/dev/null &&
+     sudo sysctl -p /etc/sysctl.d/99-inotify.conf'
+done
+```
+- `sysctl`: đọc/đặt tham số kernel. `-p <file>`: nạp tham số từ file. Mặc định Ubuntu `max_user_instances = 128`.
+- Mỗi node in `fs.inotify.max_user_instances = 1024`. Rồi chạy lại `kubectl -n openemr logs -f watcher -c db`:
+  watcher **vẫn ghi suốt** trong lúc đó (chỉ luồng log bị đứt), `--tail` không cần.
+
+### 4. Chạy bài 4
+
+Làm **bước 1 → 5 của bài 4 ở 1e** (đưa primary MariaDB về node của OpenEMR → kiểm tra operator → tắt node → chờ ~2
+phút, failover tay nếu cần → bật lại node). Ghi giờ (`date`) mỗi bước.
+
+Trong lúc chờ, theo dõi và ghi giờ các mốc dưới đây. Cột "Khi nào" tính từ lúc tắt node (T), theo `for` của rule:
+
+| Khi nào | Dashboard | Alert (severity, nguồn) |
+|---|---|---|
+| T + 15-30 s | OpenEMR DOWN; MariaDB: pod trên node chết `up` DOWN, khoảng trống ở "Vai trò" | |
+| T + ~50 s | Node Ready 3 → 2; node chết NotReady; đường CPU/RAM của nó đứt | |
+| T + ~1,5 phút | | `OpenEMRDown` (critical, 2e) → Slack đỏ. `OpenEMRNotReady` bị inhibit (chỉ thấy ở Alertmanager, bộ lọc **Inhibited**) |
+| T + ~1,5 phút | | `MariaDBDown` (critical, 2e): exporter không nối được pod trên node chết |
+| T + ~2,5 phút | Primary MariaDB `KHÔNG CÓ` (nếu chưa failover) | `MariaDBNoPrimary` (critical, 2e). Failover tay trước 2 phút thì **có thể không thấy**: ghi lại |
+| T + 2-3 phút | Replica còn lại: luồng IO `Dừng` | `MariaDBReplicationBroken` (warning, 2e), có thể |
+| Sau failover tay | Primary đổi tên pod; watcher `db` in `ok` lại | `MariaDBNoPrimary` resolved |
+| T + ~5-6 phút | Postgres: pod trên node chết mất khỏi "up" | `PostgresInstancesMissing`, `MariaDBReplicasMissing` (warning, 2e) |
+| T + ~5 phút | Pod OpenEMR bị đuổi (toleration 300 s), lên node khác, OpenEMR UP lại khi DB đã có primary | `OpenEMRDown` resolved (Slack xanh) |
+| T + ~10 phút | | `TargetDown` (warning, có sẵn trong chart): node-exporter, kubelet, longhorn-manager... của node chết |
+| T + ~15 phút | Longhorn `degraded` | `LonghornVolumeDegraded` (2e), `KubeNodeNotReady`, `KubeNodeUnreachable`, `KubePodNotReady`, `KubeStatefulSetReplicasMismatch`... (warning, có sẵn) |
+| Bật node lại | Node 3, các dải về xanh | Lần lượt **resolved** |
+
+- Thời điểm là ước lượng: `for` + chu kỳ tính rule 30 s + `group_wait` 30 s của Slack. Có alert bắn sớm/muộn hơn,
+  không bắn, hoặc alert không có trong bảng: ghi lại, đó chính là thứ cần học.
+- Muốn ít tin Slack hơn thì bật lại node trước 10 phút (sau khi đã thấy failover + OpenEMR lên lại).
+- Rule có sẵn của chart thường `for: 15m` (tránh báo động giả lúc nâng cấp node), nên 15 phút đầu chỉ alert của 2e báo.
+  Đó là lý do phải viết rule riêng cho app.
+
+### 5. Kiểm tra sau bài 4
+
+1. Chạy **K1, K2, K3** của 1e (số dòng `ha_probe` ≥ số `ok`: không mất dữ liệu).
+2. So giờ: tắt node (T) ↔ probe DOWN trên dashboard ↔ tin Slack `OpenEMRDown` ↔ watcher `web` `000`.
+3. Dashboard chọn khoảng thời gian bao trọn bài 4 (kéo chuột trên 1 đồ thị để zoom), chụp màn hình lưu lại (không
+   commit ảnh có thông tin Slack).
+4. Đếm tin Slack của bài 4 (firing + resolved), có lỗi gửi không:
+   ```bash
+   kubectl get --raw '/api/v1/namespaces/monitoring/services/kps-prometheus:9090/proxy/api/v1/query?query=sum(alertmanager_notifications_total%7Bintegration%3D%22slack%22%7D)' | jq -r '.data.result[0].value[1]'
+   kubectl get --raw '/api/v1/namespaces/monitoring/services/kps-prometheus:9090/proxy/api/v1/query?query=sum(alertmanager_notifications_failed_total%7Bintegration%3D%22slack%22%7D)' | jq -r '.data.result[0].value[1]'
+   ```
+   `%7B` `%7D` `%3D` `%22` = `{` `}` `=` `"` viết theo kiểu URL (encode), vì query nằm trong URL. Trước bài 4 tổng là 8.
+5. **Dọn dẹp** như mục *Dọn dẹp* của 1e (xoá watcher, `DROP TABLE ha_probe`, `podIndex` về 0, K3 lần cuối).
+
+### Kết quả
+
+| Hạng mục | Kết quả |
+|---|---|
+| Dashboard nạp được (số ConfigMap 29 → 30, các ô có số) | 30 ConfigMap; dashboard hiện đủ số, sống suốt bài 4 (monitoring trên master) |
+| Node tắt, giờ T | `rke2-worker` ~09:30:20 (NotReady 09:31:05). **Khác kế hoạch:** OpenEMR đã sang `rke2-worker-2` lúc 09:25 và primary MariaDB `mariadb-0` cũng ở đó → node tắt chỉ có `mariadb-2` (replica), `pg-2` (**primary Postgres**), 1 pod CoreDNS. Không chạy lại; failover MariaDB khi mất node đã đo ở bài 4 của 1e |
+| OpenEMR DOWN trên dashboard / tin Slack `OpenEMRDown` | Lỗi ~45 s (09:30:26 → 09:31:11), dưới `for` 1 m → **không** có tin (đúng thiết kế) |
+| MariaDB: failover tự hay tay, giờ primary mới | Không cần failover: primary `mariadb-0` sống. Ghi bị treo 09:30:20 → 09:31:09 (8 dòng `ERR` timeout), không phải do DB mà do **CoreDNS** (xem dưới) |
+| `MariaDBNoPrimary` có bắn không | Không (luôn có primary). `MariaDBDown` chỉ pending 15 s: series `mysql_up` của `mariadb-2` **biến mất** chứ không về 0 → rule đếm `MariaDBReplicasMissing` bắt thay: firing 09:36:00 |
+| Postgres: pod trên node tắt, failover (nếu primary) | CNPG **tự failover** `pg-2` → `pg-1`: không có primary 09:30:30 → 09:31:45 (~75 s) < `for` 2 m → `PostgresNoPrimary` không bắn (tự lành trước khi báo). `PostgresInstancesMissing` firing 09:36:00 |
+| OpenEMR UP lại (dashboard / Slack resolved) | UP lại 09:31:13 sau khi DNS hết treo |
+| Alert có sẵn của chart (tên, giờ) | ~30 alert pending từ ~09:31 (`TargetDown`, `KubeNodeNotReady`, `KubeNodeUnreachable`, `KubePodNotReady`, `KubeStatefulSetReplicasMismatch`, `KubeDaemonSetMisScheduled`, `KubePdbNotEnoughHealthyPods`...), `for` 10-15 m |
+| Số tin Slack của bài 4, lỗi gửi | (điền sau khi bật node) |
+| Không mất dữ liệu (`ha_probe` ≥ `ok`) | (điền sau khi bật node) |
+
+**Bài học 2f:**
+- Mất 1 node làm **cả cluster** chập chờn ~45 s dù app không nằm trên đó: 1 trong 2 pod CoreDNS ở node chết, Service DNS
+  vẫn gửi ~1/2 câu hỏi vào nó tới khi node `NotReady` (~45 s) → tra tên `mariadb-primary`, `openemr.openemr.svc` treo.
+- Pod chết thì series của nó **biến mất**, rule `x == 0` không bắn; rule đếm `(count(...) or vector(0)) < N` bắt được.
+- `for` lọc được sự cố tự lành (failover Postgres 75 s) → không làm phiền ai, nhưng dashboard vẫn ghi lại.
+
+### Gỡ (nếu cần)
+
+```bash
+kubectl delete -k monitoring/dashboards/
+```
+Sidecar thấy ConfigMap mất → xoá file → dashboard biến khỏi Grafana.
+
+### Commit
+
+```bash
+cd ~/hospital-platform
+git add monitoring/dashboards/ README.md docs/02-monitoring.md
+git commit -m "Add Grafana dashboard as code"
 git push
 ```

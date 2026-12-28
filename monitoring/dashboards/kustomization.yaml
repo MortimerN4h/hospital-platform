@@ -1,0 +1,25 @@
+# Dashboards as code (step 2f).
+# Each *.json file here becomes one ConfigMap labelled grafana_dashboard=1 in namespace monitoring.
+# The Grafana sidecar (grafana-sc-dashboard, see kps-values.yaml grafana.sidecar.dashboards) watches ConfigMaps
+# with that label in every namespace, copies the JSON into /tmp/dashboards and asks Grafana to reload.
+#
+# Apply:   kubectl apply -k monitoring/dashboards/
+# Preview: kubectl kustomize monitoring/dashboards/
+#
+# Edit flow: change the dashboard in the Grafana UI -> Export -> Export as JSON (no "external sharing") ->
+# replace the .json file here -> kubectl apply -k -> commit. UI changes are NOT saved by Grafana itself
+# (provisioned dashboard, allowUiUpdates false), so the file in git is the only source of truth.
+apiVersion: kustomize.config.k8s.io/v1beta1
+kind: Kustomization
+
+namespace: monitoring
+
+generatorOptions:
+  disableNameSuffixHash: true   # default false: would append a content hash (dashboard-...-7k2f9) and leave old copies behind
+  labels:
+    grafana_dashboard: "1"      # must match grafana.sidecar.dashboards.label / labelValue in kps-values.yaml
+
+configMapGenerator:
+  - name: dashboard-hospital-overview
+    files:
+      - hospital-overview.json  # key = file name; the sidecar writes it as /tmp/dashboards/hospital-overview.json
