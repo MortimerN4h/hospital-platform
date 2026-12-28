@@ -86,9 +86,19 @@ prometheus:
 # ---------------------------------------------------------------- Alertmanager
 alertmanager:
   enabled: true                          # default true
-  # config: chart default (receiver "null" = alerts go nowhere). Slack comes in 2e via AlertmanagerConfig.
+  # config: chart default (receiver "null" = alerts go nowhere; Watchdog -> "null"; 4 inhibit rules).
+  # Slack is added in 2e by an AlertmanagerConfig object (monitoring/alerting/slack.yaml), merged in by the operator.
   alertmanagerSpec:
     replicas: 1                          # default 1
+    # 2e. How the operator merges AlertmanagerConfig objects into the config:
+    #   OnNamespace (default when empty): adds matcher namespace="<namespace of the AlertmanagerConfig>" to its
+    #     routes -> our object in "monitoring" would only get alerts whose label namespace=monitoring,
+    #     never the ones from mariadb, databases, longhorn-system, openemr...
+    #   None: routes are used as written -> one AlertmanagerConfig handles alerts of the whole cluster.
+    alertmanagerConfigMatcherStrategy:   # default {} (= OnNamespace)
+      type: None
+    alertmanagerConfigSelector: {}       # default {} = every AlertmanagerConfig ...
+    alertmanagerConfigNamespaceSelector: {}  # default {} = ... in every namespace
     retention: 120h                      # default 120h: how long silences/notification log are kept
     storage: {}                          # default {} = emptyDir: silences lost on restart (OK for the lab)
     nodeSelector:

@@ -32,7 +32,8 @@ hospital-platform/
     ├── rke2/              # file drop-in RKE2: mở metrics (2a), giảm CPU request control plane (2b)
     ├── kps-values.yaml    # values chart kube-prometheus-stack (bước 2b)
     ├── blackbox-values.yaml  # values chart blackbox exporter, kiểm tra OpenEMR từ bên ngoài (bước 2d)
-    └── targets/           # ServiceMonitor/PodMonitor/Probe: Longhorn, PostgreSQL, OpenEMR (bước 2d)
+    ├── targets/           # ServiceMonitor/PodMonitor/Probe: Longhorn, PostgreSQL, OpenEMR (bước 2d)
+    └── alerting/          # PrometheusRule (17 alert) + AlertmanagerConfig gửi Slack (bước 2e)
 ```
 Các phase sau sẽ thêm `.github/workflows/`, `security/`, `logging/`.
 

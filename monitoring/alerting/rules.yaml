@@ -1,0 +1,215 @@
+# Step 2e: alert rules for the hospital stack (OpenEMR, MariaDB, PostgreSQL, Longhorn).
+# PrometheusRule = rules Prometheus evaluates every 30s (evaluation_interval). The Prometheus Operator picks up
+# every PrometheusRule in every namespace (ruleSelector/ruleNamespaceSelector = {} in kps-values.yaml) and the
+# chart's admission webhook rejects invalid PromQL at "kubectl apply".
+#
+# How one rule works:
+#   expr   : PromQL. Each series it returns = one alert (labels of the series + "labels:" below).
+#            Empty result = no alert. So "expr" always describes the BAD state.
+#   for    : the expr must keep returning the series this long (state "pending") before the alert "fires".
+#            Avoids alerts for blips (a pod restarting in 20 s).
+#   labels : added to the alert. "severity" drives routing in Alertmanager (monitoring/alerting/slack.yaml):
+#            critical/warning -> Slack, info -> nowhere.
+#   annotations: text for humans; {{ $labels.x }} = label x of the series, {{ $value }} = its value.
+#
+# Rules already shipped by kube-prometheus-stack are NOT repeated here (node NotReady, pod crash looping,
+# TargetDown, disk filling up, PVC almost full...): kubectl -n monitoring get prometheusrule
+#
+# Traps found in 2d, handled below:
+#   - A series that DISAPPEARS (pod/target gone) never equals 0 -> "x == 0" stays silent. Use absent(...) or
+#     "(count(...) or vector(0)) < N" to alert on missing members.
+#   - The MariaDB primary has no mysql_slave_status_* series at all (it replicates from nobody).
+#   - Longhorn reports state="unknown" for DETACHED volumes (odoo-data when Odoo is scaled to 0) -> never alert
+#     on state!="healthy", only on degraded/faulted.
+apiVersion: monitoring.coreos.com/v1
+kind: PrometheusRule
+metadata:
+  name: hospital-alerts
+  namespace: monitoring
+spec:
+  groups:
+    # ------------------------------------------------------------------ OpenEMR (blackbox probes, 2d)
+    - name: openemr
+      interval: 30s                    # default: empty = global evaluation_interval (30s)
+      rules:
+        - alert: OpenEMRDown
+          # livez failed: PHP/Apache not answering (no pod Ready behind Service openemr, or the pod hangs)
+          expr: probe_success{job="openemr-live"} == 0
+          for: 1m
+          labels:
+            severity: critical
+            namespace: openemr         # probe series carry namespace="monitoring" (where the Probe lives); override
+          annotations:
+            summary: OpenEMR is down
+            description: "{{ $labels.instance }} has been failing for more than 1 minute. Users cannot open OpenEMR."
+        - alert: OpenEMRNotReady
+          # readyz failed: app answers but a dependency is broken (DB, sessions, disk). Hidden while OpenEMRDown
+          # fires (inhibit rule in slack.yaml), so it means "app up, DB side broken".
+          expr: probe_success{job="openemr-ready"} == 0
+          for: 2m
+          labels:
+            severity: critical
+            namespace: openemr
+          annotations:
+            summary: OpenEMR is up but not ready (database or storage problem)
+            description: "{{ $labels.instance }} reports not ready for more than 2 minutes. Check MariaDB first."
+        - alert: OpenEMRProbeMissing
+          # no probe result at all: blackbox exporter or the Probe object is gone -> OpenEMR is unmonitored
+          expr: absent(probe_success{job="openemr-ready"})
+          for: 5m
+          labels:
+            severity: warning
+            namespace: monitoring
+          annotations:
+            summary: No OpenEMR probe results
+            description: Prometheus has no probe_success for openemr-ready. Check the blackbox exporter and Probe objects in namespace monitoring.
+
+    # ------------------------------------------------------------------ MariaDB (mysqld-exporter, 2d)
+    - name: mariadb
+      rules:
+        - alert: MariaDBDown
+          # exporter is up but cannot log in to this pod (pod down, node down, mysqld hung)
+          expr: mysql_up{job="mariadb-metrics"} == 0
+          for: 1m
+          labels:
+            severity: critical
+          annotations:
+            summary: "MariaDB {{ $labels.target }} is down"
+            description: "The exporter cannot connect to {{ $labels.target }} (role {{ $labels.role }}) for more than 1 minute."
+        - alert: MariaDBExporterDown
+          # no MariaDB metrics at all -> every other MariaDB rule is blind
+          expr: absent(up{job="mariadb-metrics"} == 1)
+          for: 5m
+          labels:
+            severity: warning
+            namespace: mariadb
+          annotations:
+            summary: MariaDB metrics are missing
+            description: Prometheus cannot scrape the mariadb-metrics exporter. MariaDB alerts are blind until it is back.
+        - alert: MariaDBNoPrimary
+          # no pod with read_only=0 = nobody accepts writes -> OpenEMR cannot save anything.
+          # This is what happened in test 4 of step 1e (automatic failover did not run).
+          expr: absent(mysql_global_variables_read_only{job="mariadb-metrics"} == 0)
+          for: 2m
+          labels:
+            severity: critical
+            namespace: mariadb
+          annotations:
+            summary: MariaDB has no writable primary
+            description: "No MariaDB pod has read_only=0 for more than 2 minutes: writes fail. If automatic failover does not happen, fail over by hand (docs/01-deploy.md, step 1e test 4)."
+        - alert: MariaDBMultiplePrimaries
+          # 2 writable pods = split-brain (test 3 of 1e before semiSyncBootAsReplica). Data written to the wrong one is lost.
+          expr: count(mysql_global_variables_read_only{job="mariadb-metrics"} == 0) > 1
+          for: 1m
+          labels:
+            severity: critical
+            namespace: mariadb
+          annotations:
+            summary: "MariaDB split-brain: {{ $value }} writable pods"
+            description: More than one MariaDB pod accepts writes. Stop writes and check which pod the mariadb-primary Service points to.
+        - alert: MariaDBReplicationBroken
+          # replica thread stopped (error 1236, 1396... seen in 1e). "or" = either thread
+          expr: >-
+            mysql_slave_status_slave_io_running{job="mariadb-metrics"} == 0
+            or mysql_slave_status_slave_sql_running{job="mariadb-metrics"} == 0
+          for: 2m
+          labels:
+            severity: warning
+          annotations:
+            summary: "MariaDB replication stopped on {{ $labels.target }}"
+            description: "Replication thread {{ $labels.__name__ }} = 0 on {{ $labels.target }} (source {{ $labels.master_host }}). Check SHOW REPLICA STATUS (docs/01-deploy.md, check K3)."
+        - alert: MariaDBReplicasMissing
+          # fewer than 2 replicas replicating. Catches replicas whose series VANISHED (pod gone): count of nothing
+          # is empty, "or vector(0)" turns it into 0.
+          expr: (count(mysql_slave_status_slave_sql_running{job="mariadb-metrics"} == 1) or vector(0)) < 2
+          for: 5m
+          labels:
+            severity: warning
+            namespace: mariadb
+          annotations:
+            summary: "Only {{ $value }} of 2 MariaDB replicas are replicating"
+            description: A replica is down or not replicating. One more failure and there is no failover candidate.
+        - alert: MariaDBReplicationLag
+          expr: mysql_slave_status_seconds_behind_master{job="mariadb-metrics"} > 30
+          for: 5m
+          labels:
+            severity: warning
+          annotations:
+            summary: "MariaDB replica {{ $labels.target }} is {{ $value }}s behind"
+            description: "Replica {{ $labels.target }} lags more than 30 s for 5 minutes. A failover now would lose or wait for that data."
+
+    # ------------------------------------------------------------------ PostgreSQL (CNPG, 2d)
+    - name: postgresql
+      rules:
+        - alert: PostgresInstanceDown
+          # CNPG's built-in exporter reports Postgres unreachable from inside the pod
+          expr: cnpg_collector_up{job="monitoring/pg"} == 0
+          for: 1m
+          labels:
+            severity: critical
+          annotations:
+            summary: "PostgreSQL {{ $labels.pod }} is down"
+            description: "Instance {{ $labels.pod }} of cluster {{ $labels.cluster }} does not answer for more than 1 minute."
+        - alert: PostgresInstancesMissing
+          # pod gone/not scraped -> its series disappear (cnpg_collector_up == 0 cannot see it)
+          expr: (count(cnpg_collector_up{job="monitoring/pg"} == 1) or vector(0)) < 3
+          for: 5m
+          labels:
+            severity: warning
+            namespace: databases
+          annotations:
+            summary: "Only {{ $value }} of 3 PostgreSQL instances are up"
+            description: "Check: kubectl -n databases get pod -l cnpg.io/cluster=pg"
+        - alert: PostgresNoPrimary
+          # no instance out of recovery = no primary = Odoo/Fineract cannot write
+          expr: absent(cnpg_pg_replication_in_recovery{job="monitoring/pg"} == 0)
+          for: 2m
+          labels:
+            severity: critical
+            namespace: databases
+          annotations:
+            summary: PostgreSQL cluster pg has no primary
+            description: "No instance is out of recovery for more than 2 minutes. CNPG fails over in seconds normally: check kubectl cnpg status pg -n databases."
+        - alert: PostgresReplicationLag
+          expr: cnpg_pg_replication_lag{job="monitoring/pg"} > 30
+          for: 5m
+          labels:
+            severity: warning
+          annotations:
+            summary: "PostgreSQL replica {{ $labels.pod }} is {{ $value }}s behind"
+            description: "Replica {{ $labels.pod }} lags more than 30 s for 5 minutes."
+
+    # ------------------------------------------------------------------ Longhorn (2d)
+    - name: longhorn
+      rules:
+        - alert: LonghornVolumeDegraded
+          # fewer healthy replicas than configured (node down, replica rebuilding). Longhorn rebuilds by itself,
+          # hence the long "for": only alert if it does not recover.
+          expr: longhorn_volume_robustness{state="degraded"} == 1
+          for: 15m
+          labels:
+            severity: warning
+          annotations:
+            summary: "Longhorn volume {{ $labels.pvc }} is degraded"
+            description: "PVC {{ $labels.pvc_namespace }}/{{ $labels.pvc }} has been degraded for 15 minutes (missing replicas, not rebuilt)."
+        - alert: LonghornVolumeFaulted
+          # no usable replica: the pod using it cannot run (all longhorn-db volumes have 1 replica -> node down = faulted)
+          expr: longhorn_volume_robustness{state="faulted"} == 1
+          for: 2m
+          labels:
+            severity: critical
+          annotations:
+            summary: "Longhorn volume {{ $labels.pvc }} is faulted"
+            description: "PVC {{ $labels.pvc_namespace }}/{{ $labels.pvc }} has no healthy replica. Its pod cannot start until a replica node is back."
+        - alert: LonghornNodeStorageLow
+          # space Longhorn can still give to NEW replicas on this node (max - reserved - scheduled, as in 2b).
+          # Below this, new PVCs/replicas cannot be placed on the node.
+          expr: >-
+            (longhorn_node_storage_capacity_bytes - longhorn_node_storage_reservation_bytes
+            - longhorn_node_storage_scheduled_bytes) / 1024^3 < 2
+          for: 10m
+          labels:
+            severity: warning
+          annotations:
+            summary: "Longhorn on {{ $labels.node }} has {{ $value | printf \"%.1f\" }} GiB left to schedule"
+            description: "Node {{ $labels.node }} can host less than 2 GiB of new replicas. Grow the disk (step 2b part B) or remove volumes."

@@ -1,0 +1,62 @@
+# Step 2e: send warning/critical alerts to Slack.
+# AlertmanagerConfig = a piece of Alertmanager config (route + receivers + inhibit rules) as a Kubernetes object.
+# The Prometheus Operator merges it into the config generated from kps-values.yaml (secret
+# alertmanager-kps-alertmanager-generated) as a CHILD route of the root route; Alertmanager reloads by itself.
+# With alertmanagerConfigMatcherStrategy None (kps-values.yaml) the matchers below are used as written,
+# so this object receives alerts from every namespace.
+#
+# Resulting routing tree:
+#   root (receiver "null", from the chart)
+#   ├── this route: severity =~ warning|critical  -> Slack
+#   └── alertname = Watchdog                      -> "null"
+#   anything else (severity info/none)            -> root receiver "null" = dropped
+#
+# The webhook URL is a secret (anyone holding it can post to the channel): it lives ONLY in
+# Secret "slack-webhook" (key "url"), created by hand in step 2e, never in Git.
+apiVersion: monitoring.coreos.com/v1alpha1
+kind: AlertmanagerConfig
+metadata:
+  name: slack
+  namespace: monitoring                # must be the namespace of the Secret below
+spec:
+  route:
+    receiver: slack
+    matchers:
+      - name: severity
+        matchType: "=~"                # default "=" ; =~ = regex
+        value: "warning|critical"
+    # Grouping: alerts with the same alertname + namespace go into ONE Slack message
+    # (node down -> 3 MariaDBDown/Longhorn alerts arrive together, not one by one).
+    groupBy: [alertname, namespace]    # default: root's group_by ([namespace] in the chart config)
+    groupWait: 30s                     # default 30s: wait for more alerts of a new group before the first message
+    groupInterval: 5m                  # default 5m: wait before telling about changes in a group already notified
+    repeatInterval: 4h                 # default 4h (chart root: 12h): re-send a still-firing group this often
+
+  receivers:
+    - name: slack
+      slackConfigs:
+        - apiURL:
+            name: slack-webhook        # Secret in the same namespace
+            key: url
+          # channel: omitted -> the channel chosen when the incoming webhook was created (default)
+          sendResolved: true           # default false here (v1alpha1 CRD); true = also post when the alert ends
+          username: Alertmanager       # default "" (webhook's app name). Incoming webhooks may ignore it
+          # Go templates, data = one notification group: .Status (firing/resolved), .Alerts, .CommonLabels...
+          color: '{{ if eq .Status "firing" }}{{ if eq .CommonLabels.severity "critical" }}danger{{ else }}warning{{ end }}{{ else }}good{{ end }}'
+          title: '[{{ .Status | toUpper }}{{ if eq .Status "firing" }}:{{ .Alerts.Firing | len }}{{ end }}] {{ .CommonLabels.alertname }}'
+          text: |-
+            {{ range .Alerts }}*{{ .Labels.severity | toUpper }}* {{ .Annotations.summary }}
+            {{ .Annotations.description }}
+            _namespace {{ .Labels.namespace }}, since {{ .StartsAt.Format "15:04:05 UTC" }}{{ if eq .Status "resolved" }}, resolved {{ .EndsAt.Format "15:04:05 UTC" }}{{ end }}_
+            {{ end }}
+
+  inhibitRules:
+    # While OpenEMR is fully down, "not ready" says nothing new: mute it.
+    # (The chart already mutes warning/info when a critical alert with the same alertname+namespace fires.)
+    - sourceMatch:
+        - name: alertname
+          value: OpenEMRDown
+      targetMatch:
+        - name: alertname
+          value: OpenEMRNotReady
+      equal: [namespace]

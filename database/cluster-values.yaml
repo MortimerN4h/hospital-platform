@@ -135,7 +135,9 @@ mariadb:
         node-role.kubernetes.io/control-plane: "true"   # default: none (any node)
       resources:               # default: none
         requests: {cpu: 10m, memory: 32Mi}
-        limits: {cpu: 100m, memory: 128Mi}
+        # 2e: cpu limit 100m -> 300m. Throttled ~28% of CFS periods (alert CPUThrottlingHigh, info) although it
+        # averages ~2m: every scrape it opens 3 connections at once (multi-target). Same fix as the Grafana sidecar (2c).
+        limits: {cpu: 300m, memory: 128Mi}
     serviceMonitor:
       enabled: true            # default true when metrics.enabled
       interval: 30s            # default: empty = Prometheus global scrape_interval (30s in kube-prometheus-stack)

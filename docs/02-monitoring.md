@@ -38,8 +38,8 @@ flowchart LR
 | 2a | Chuẩn bị cluster: mở metrics của control plane RKE2 |
 | 2b | Đọc chart, viết `monitoring/kps-values.yaml`, cài kube-prometheus-stack |
 | 2c | Khám phá: trang Targets, PromQL cơ bản, dashboard có sẵn |
-| **2d** | Giám sát app: MariaDB, CNPG, Longhorn, OpenEMR (blackbox `Probe`) |
-| 2e | Cảnh báo: `PrometheusRule` + Alertmanager gửi Slack |
+| 2d | Giám sát app: MariaDB, CNPG, Longhorn, OpenEMR (blackbox `Probe`) |
+| **2e** | Cảnh báo: `PrometheusRule` + Alertmanager gửi Slack |
 | 2f | Dashboard as code + chạy lại bài 4 của 1e, xem đồ thị và cảnh báo |
 
 ## Phiên bản
@@ -1412,5 +1412,311 @@ Repo hospital-platform:
 cd ~/hospital-platform
 git add database/cluster-values.yaml monitoring/blackbox-values.yaml monitoring/targets/ README.md docs/02-monitoring.md
 git commit -m "Add DB, storage and OpenEMR scrape targets"   # gồm cả bảng kết quả 2c
+git push
+```
+
+---
+
+## 2e. Cảnh báo: `PrometheusRule` + Alertmanager gửi Slack
+
+Mục tiêu: khi OpenEMR, MariaDB, PostgreSQL hoặc Longhorn gặp sự cố, **có tin nhắn Slack** (và tin "đã hết" khi
+khoẻ lại), không phải ngồi nhìn dashboard. Tới cuối 2d, Prometheus đã có số liệu nhưng:
+- chưa có rule nào cho app của mình (chart chỉ có rule cho Kubernetes/node);
+- Alertmanager gửi mọi alert vào receiver `"null"` = vứt đi.
+
+```mermaid
+flowchart LR
+    subgraph Prometheus
+        R["PrometheusRule hospital-alerts<br/>17 rule, tính mỗi 30 s"]
+        D["Rule có sẵn của chart<br/>(node, pod, Kubernetes)"]
+    end
+    R -- "alert firing / resolved" --> AM
+    D --> AM
+    subgraph AM["Alertmanager"]
+        direction TB
+        G["Gom nhóm, chờ, lặp lại<br/>(group_wait, repeat_interval)"]
+        I["Inhibit: ẩn alert thừa"]
+        RT{"Route theo nhãn severity"}
+        G --> I --> RT
+    end
+    RT -- "warning, critical" --> S["Slack<br/>(webhook trong Secret)"]
+    RT -- "info, none" --> N["null (bỏ)"]
+```
+
+**Ai làm gì:**
+
+| Thành phần | Việc | Ở đâu |
+|---|---|---|
+| Prometheus | Tính `expr` của rule; đúng liên tục đủ `for` → gửi alert sang Alertmanager | `PrometheusRule` (`monitoring/alerting/rules.yaml`) |
+| Alertmanager | **Không tính toán gì**. Nhận alert → gom nhóm → ẩn alert thừa → chọn nơi gửi → gửi lại nếu còn firing → gửi "resolved" | Cấu hình chart + `AlertmanagerConfig` (`monitoring/alerting/slack.yaml`) |
+| Prometheus Operator | Đọc 2 loại object trên → sinh file cấu hình thật cho Prometheus/Alertmanager → 2 bên tự nạp lại | (đã chạy từ 2b) |
+
+**Vòng đời 1 alert:** `inactive` (expr rỗng) → `pending` (expr có kết quả, chưa đủ `for`) → `firing` (đủ `for`,
+gửi sang Alertmanager) → `inactive` khi expr rỗng lại (Alertmanager gửi tin **resolved**).
+
+### Các quyết định
+
+| # | Quyết định | Vì sao |
+|---|---|---|
+| 1 | 1 file rule tự viết cho stack hospital (17 rule), **không** lặp lại rule chart đã có | Chart đã có: node NotReady, pod CrashLoop, `TargetDown`, đĩa node sắp đầy, PVC sắp đầy... (`kubectl -n monitoring get prometheusrule`). Rule CNPG có sẵn trong chart `cnpg/cluster` cũng không bật để mọi rule nằm 1 chỗ, viết theo đúng bẫy đã gặp |
+| 2 | Chỉ `warning` + `critical` lên Slack; `info` và `none` bỏ | `info` (ví dụ `CPUThrottlingHigh`) không cần ai làm gì ngay → đọc trên UI khi rảnh. Kênh Slack ồn = mọi người tắt thông báo = mất tác dụng |
+| 3 | Route khai báo bằng `AlertmanagerConfig` (CRD), không sửa `alertmanager.config` trong values chart | Thêm/sửa route = `kubectl apply`, không cần `helm upgrade`. Đúng lựa chọn đã chốt ở plan |
+| 4 | `alertmanagerConfigMatcherStrategy: None` (sửa `kps-values.yaml`) | Mặc định `OnNamespace`: operator tự thêm điều kiện `namespace="monitoring"` (ns của object) vào route → chỉ nhận alert có nhãn `namespace=monitoring`, **mất** hết alert của `mariadb`, `databases`, `openemr`... |
+| 5 | URL webhook chỉ nằm trong Secret `slack-webhook`, nhập bằng `read -s` | Ai có URL là post được vào kênh. Repo public. Không để URL trong file, lịch sử shell hay tham số lệnh |
+| 6 | Gom nhóm theo `alertname` + `namespace`, nhắc lại mỗi 4 h | Tắt 1 node = nhiều alert cùng tên (3 volume faulted...) → 1 tin thay vì 3. 4 h: đủ nhắc, không spam |
+| 7 | `OpenEMRDown` ẩn (inhibit) `OpenEMRNotReady` | App chết hẳn thì "not ready" chẳng nói thêm gì. Còn lại `NotReady` một mình = app sống nhưng DB/đĩa hỏng → biết ngay chỗ hỏng |
+| 8 | Nâng CPU limit `mysqld-exporter` 100m → 300m trước khi nối Slack | Exporter bị bóp CPU ~28% chu kỳ (alert `CPUThrottlingHigh`, info) vì mỗi lần scrape mở 3 kết nối cùng lúc. Cùng cách sửa như sidecar Grafana ở 2c. Dọn nhiễu trước khi bật kênh |
+
+### Các rule
+
+File `monitoring/alerting/rules.yaml`. Mọi `expr` đều mô tả **trạng thái xấu**: có kết quả = có alert, rỗng =
+khoẻ. Đã chạy thử từng `expr` trên cluster khoẻ (28/12): **cả 17 đều rỗng**.
+
+| Nhóm | Alert | `expr` (rút gọn) | `for` | Mức |
+|---|---|---|---|---|
+| openemr | `OpenEMRDown` | `probe_success{job="openemr-live"} == 0` | 1m | critical |
+| | `OpenEMRNotReady` | `probe_success{job="openemr-ready"} == 0` | 2m | critical |
+| | `OpenEMRProbeMissing` | `absent(probe_success{job="openemr-ready"})` | 5m | warning |
+| mariadb | `MariaDBDown` | `mysql_up == 0` | 1m | critical |
+| | `MariaDBExporterDown` | `absent(up{job="mariadb-metrics"} == 1)` | 5m | warning |
+| | `MariaDBNoPrimary` | `absent(mysql_global_variables_read_only == 0)` | 2m | critical |
+| | `MariaDBMultiplePrimaries` | `count(mysql_global_variables_read_only == 0) > 1` | 1m | critical |
+| | `MariaDBReplicationBroken` | `slave_io_running == 0 or slave_sql_running == 0` | 2m | warning |
+| | `MariaDBReplicasMissing` | `(count(slave_sql_running == 1) or vector(0)) < 2` | 5m | warning |
+| | `MariaDBReplicationLag` | `seconds_behind_master > 30` | 5m | warning |
+| postgresql | `PostgresInstanceDown` | `cnpg_collector_up == 0` | 1m | critical |
+| | `PostgresInstancesMissing` | `(count(cnpg_collector_up == 1) or vector(0)) < 3` | 5m | warning |
+| | `PostgresNoPrimary` | `absent(cnpg_pg_replication_in_recovery == 0)` | 2m | critical |
+| | `PostgresReplicationLag` | `cnpg_pg_replication_lag > 30` | 5m | warning |
+| longhorn | `LonghornVolumeDegraded` | `longhorn_volume_robustness{state="degraded"} == 1` | 15m | warning |
+| | `LonghornVolumeFaulted` | `longhorn_volume_robustness{state="faulted"} == 1` | 2m | critical |
+| | `LonghornNodeStorageLow` | `(capacity - reservation - scheduled) / 1024^3 < 2` | 10m | warning |
+
+**3 kỹ thuật PromQL cho alert** (đều từ bẫy ở 2d):
+
+| Vấn đề | Ví dụ | Cách viết |
+|---|---|---|
+| Thành viên **biến mất** (pod chết → series mất) thì `x == 0` không bao giờ đúng | Replica MariaDB chết: series `mysql_slave_status_*` của nó mất luôn | Đếm cái **còn sống** rồi so: `count(x == 1) < 2`. Nhưng đếm 0 phần tử trả về **rỗng** chứ không phải 0 → thêm `or vector(0)` |
+| Cần báo khi **không có** cái gì đó | Không pod MariaDB nào `read_only = 0` = không ai nhận ghi (đúng cảnh bài 4 của 1e) | `absent(expr)`: trả về 1 khi `expr` rỗng, rỗng khi `expr` có kết quả |
+| Giá trị bình thường cũng "không khoẻ" | Volume detached có `state="unknown"` | Chỉ liệt kê trạng thái xấu thật: `state="degraded"`, `state="faulted"`, không dùng `state!="healthy"` |
+
+`for` khác nhau theo mức tự lành: Longhorn tự dựng lại bản sao (vài phút) → `degraded` chờ 15m; không có primary
+thì OpenEMR không ghi được → chờ 2m.
+
+`absent(...)` và `count(...)` trả về series **không có nhãn** → rule tự gắn `labels: namespace: ...` để Alertmanager
+gom nhóm và tin Slack ghi đúng namespace. Probe nằm ở ns `monitoring` nên rule OpenEMR ghi đè `namespace: openemr`.
+
+### 0. Chuẩn bị
+
+```bash
+cd ~/hospital-platform
+git status
+kubectl get nodes
+kubectl get mariadb -n mariadb
+kubectl -n openemr get pod
+```
+Mở Prometheus (19090) và Alertmanager (19093), mỗi lệnh 1 terminal, giữ chạy:
+```bash
+kubectl -n monitoring port-forward svc/kps-prometheus 19090:9090
+kubectl -n monitoring port-forward svc/kps-alertmanager 19093:9093
+```
+Trang Prometheus → **Alerts**: hiện chỉ có `Watchdog` firing, `InfoInhibitor` firing và
+`CPUThrottlingHigh` (exporter MariaDB, info) pending/firing.
+
+- `Watchdog`: luôn firing để chứng minh đường Prometheus → Alertmanager còn sống (hệ thống ngoài báo động khi
+  **không** nhận được nó nữa). Chart gửi nó vào `"null"`.
+- `InfoInhibitor`: firing khi trong 1 namespace có alert `info` mà không có `warning`/`critical` → dùng để ẩn
+  alert `info`. Mức `none`, không bao giờ gửi đi.
+
+### 1. Dọn nhiễu: CPU limit của exporter MariaDB
+
+Đo mức bị bóp (cùng câu như 2c, gom theo pod):
+```promql
+sum by (pod) (rate(container_cpu_cfs_throttled_periods_total{namespace="mariadb",container="exporter"}[30m]))
+/ sum by (pod) (rate(container_cpu_cfs_periods_total{namespace="mariadb",container="exporter"}[30m]))
+```
+Đo 28/12: **0.28** (ngưỡng alert 0.25), trong khi CPU dùng trung bình chỉ ~2m.
+
+`database/cluster-values.yaml`: `metrics.exporter.resources.limits.cpu` 100m → 300m. Áp:
+```bash
+git diff database/cluster-values.yaml
+helm upgrade mariadb mariadb-operator/mariadb-cluster --version 26.10.2 -n mariadb \
+  -f database/cluster-values.yaml
+kubectl -n mariadb get pod -o wide
+```
+Chỉ pod `mariadb-metrics-...` được tạo lại (AGE mới); `mariadb-0..2` giữ nguyên AGE, RESTARTS. Sau ~15–30 phút
+chạy lại câu đo: xuống dưới 0.25, `CPUThrottlingHigh` biến khỏi trang Alerts.
+
+### 2. Nạp rule
+
+Đọc `monitoring/alerting/rules.yaml` (chú thích đầu file giải thích `expr`, `for`, `labels`, `annotations`).
+
+**2.1. Kiểm tra cú pháp bằng `promtool`** (có sẵn trong pod Prometheus) trước khi apply:
+```bash
+python3 -c "import yaml; d=yaml.safe_load(open('monitoring/alerting/rules.yaml')); print(yaml.safe_dump({'groups': d['spec']['groups']}))" \
+  | kubectl -n monitoring exec -i prometheus-kps-prometheus-0 -c prometheus -- promtool check rules /dev/stdin
+```
+- `promtool check rules`: kiểm tra file rule của Prometheus (PromQL đúng cú pháp, template annotation đúng).
+- File của mình là object Kubernetes; `promtool` cần file rule gốc (chỉ có khoá `groups:`) → đoạn `python3` bóc
+  `spec.groups` ra.
+- `kubectl exec -i ... /dev/stdin`: đưa nội dung qua stdin vào lệnh trong pod, không cần chép file vào pod.
+- Kỳ vọng: `SUCCESS: 17 rules found`.
+
+(Lớp kiểm tra thứ 2: lúc `kubectl apply`, admission webhook của operator từ chối rule sai PromQL.)
+
+**2.2. Apply:**
+```bash
+kubectl apply -f monitoring/alerting/rules.yaml
+kubectl -n monitoring get prometheusrule hospital-alerts
+```
+Operator chuyển object thành file rule trong ConfigMap `prometheus-kps-prometheus-rulefiles-0`, sidecar
+`config-reloader` báo Prometheus nạp lại (~1 phút).
+
+**2.3. Kiểm tra:**
+```bash
+kubectl get --raw '/api/v1/namespaces/monitoring/services/kps-prometheus:9090/proxy/api/v1/rules?type=alert' \
+  | jq -r '.data.groups[] | select(.name|test("openemr|mariadb|postgresql|longhorn")) | "\(.name): \(.rules|length) rule, \([.rules[].state]|unique)"'
+```
+Kỳ vọng: `openemr: 3`, `mariadb: 7`, `postgresql: 4`, `longhorn: 3`, mọi state `inactive`. Nếu chạy ngay sau
+`apply` mà thấy `["unknown"]`: nhóm đó **chưa được tính lần nào** (operator cần ~1 phút để nạp rule vào Prometheus,
+rồi mỗi nhóm tự chờ tới lượt trong chu kỳ 30 s). Đợi 1 phút chạy lại là thành `inactive`. Trên UI: trang
+**Alerts** → bộ lọc `inactive` → thấy 4 nhóm mới; bấm 1 rule để xem `expr`, `for`, `labels`.
+
+### 3. Tạo Slack incoming webhook
+
+**3.1. Trên Slack** (trình duyệt, đăng nhập workspace của bạn):
+1. Tạo channel nhận cảnh báo, ví dụ `#alerts-lab`.
+2. Mở `https://api.slack.com/apps` → **Create New App** → **From scratch** → tên `Alertmanager lab`, chọn workspace.
+3. Menu trái **Incoming Webhooks** → bật **Activate Incoming Webhooks**.
+4. **Add New Webhook** (cuối trang) → chọn channel `#alerts-lab` → **Allow**.
+5. Bấm **Copy** URL dạng `https://hooks.slack.com/services/T.../B.../...`. **Không** dán URL vào file, chat, commit.
+
+**3.2. Lưu vào Secret** (bastion):
+```bash
+read -rs -p "Slack webhook URL: " SLACK_URL; echo
+echo "${#SLACK_URL} ký tự, bắt đầu: $(printf '%s' "$SLACK_URL" | cut -c1-33)"
+printf '%s' "$SLACK_URL" | LC_ALL=C tr -d 'A-Za-z0-9:/._-' | od -c
+curl -sS -X POST -H 'Content-type: application/json' --data '{"text":"Test từ bastion (2e)"}' "$SLACK_URL"; echo
+printf '%s' "$SLACK_URL" | kubectl -n monitoring create secret generic slack-webhook --from-file=url=/dev/stdin
+unset SLACK_URL
+kubectl -n monitoring get secret slack-webhook
+```
+- `read -rs -p`: hỏi và đọc vào biến; `-s` không hiện chữ khi dán, `-r` giữ nguyên ký tự `\`. Không vào lịch sử
+  shell (khác với gõ thẳng URL trong lệnh). Chạy **từng dòng**: dán cả khối thì `read` nuốt luôn dòng kế tiếp.
+- 2 dòng kiểm tra (không in phần bí mật): dòng 1 in độ dài (~77-81) + 33 ký tự đầu (phải là
+  `https://hooks.slack.com/services/`). Dòng 2 xoá mọi ký tự hợp lệ của URL rồi in phần còn lại bằng `od -c`
+  (in từng byte, `\r` = Enter kiểu Windows, `   ` = dấu cách). Đúng thì chỉ in `0000000`. Biến rỗng, có dấu cách
+  hay `\r` → `curl: (3) URL rejected: Malformed input to a URL function` → chạy lại `read`.
+- `curl ... "$SLACK_URL"`: gửi thử 1 tin. Slack trả `ok` và channel có tin nhắn. Sai URL → `invalid_token` hoặc
+  `no_service`.
+- `printf '%s' ... | --from-file=url=/dev/stdin`: tạo Secret từ stdin. Không dùng `--from-literal=url=$SLACK_URL`
+  (URL hiện trong danh sách tiến trình `ps`), không dùng `echo`/`<<<` (thêm ký tự xuống dòng vào cuối URL → Slack
+  báo lỗi).
+- `unset`: xoá biến khỏi shell.
+
+### 4. Đổi cách operator ghép `AlertmanagerConfig`
+
+`monitoring/kps-values.yaml`: thêm `alertmanagerConfigMatcherStrategy: {type: None}` (đọc chú thích trong file).
+```bash
+git diff monitoring/kps-values.yaml
+helm upgrade kps oci://ghcr.io/prometheus-community/charts/kube-prometheus-stack --version 96.9.1 \
+  -n monitoring -f monitoring/kps-values.yaml
+kubectl -n monitoring get alertmanager kps-alertmanager -o jsonpath='{.spec.alertmanagerConfigMatcherStrategy}'; echo
+```
+Kỳ vọng `{"type":"None"}`. Helm lên revision 3.
+
+### 5. Nối Slack: `AlertmanagerConfig`
+
+Đọc `monitoring/alerting/slack.yaml`: `route` (chỉ `severity` = warning/critical, gom nhóm), `receivers`
+(Slack, URL lấy từ Secret, mẫu tin nhắn), `inhibitRules`.
+
+Mẫu tin nhắn là **Go template**, dữ liệu là 1 nhóm alert: `.Status` (`firing`/`resolved`), `.Alerts` (danh sách),
+`.CommonLabels` (nhãn chung của cả nhóm). `{{ range .Alerts }}...{{ end }}` = lặp từng alert.
+
+```bash
+kubectl apply -f monitoring/alerting/slack.yaml
+kubectl -n monitoring get alertmanagerconfig slack
+```
+Secret phải có **trước**: thiếu Secret thì operator bỏ qua cả object (log operator báo lỗi), không có route Slack.
+
+**Xem cấu hình Alertmanager operator sinh ra** (lọc bỏ dòng chứa URL webhook, vì operator chép URL vào đây):
+```bash
+kubectl -n monitoring get secret alertmanager-kps-alertmanager-generated -o jsonpath='{.data.alertmanager\.yaml\.gz}' \
+  | base64 -d | gunzip | grep -v -i 'api_url'
+```
+Kỳ vọng:
+- dưới `route.routes` có route mới: `receiver: monitoring/slack/slack` (tên = `<ns>/<object>/<receiver>`),
+  `matchers: severity=~"warning|critical"`, **không** có `namespace="monitoring"` (nhờ bước 4);
+- `receivers` có `monitoring/slack/slack` với `slack_configs`;
+- `inhibit_rules` thêm luật OpenEMRDown → OpenEMRNotReady.
+
+Alertmanager nạp được không:
+```promql
+alertmanager_config_last_reload_successful
+```
+Phải = 1. Trang Alertmanager (19093) → **Status** → mục Config hiện cấu hình đang chạy.
+
+### 6. Thử đường gửi bằng alert giả (`amtool`)
+
+`amtool` = công cụ dòng lệnh của Alertmanager, có sẵn trong pod. Gửi thẳng 1 alert vào Alertmanager (bỏ qua
+Prometheus) để thử route + Slack:
+```bash
+kubectl -n monitoring exec alertmanager-kps-alertmanager-0 -c alertmanager -- \
+  amtool alert add alertname=SlackTest severity=warning namespace=monitoring \
+  --annotation=summary="Test alert from amtool" --annotation=description="Step 2e, route check" \
+  --alertmanager.url=http://localhost:9093
+kubectl -n monitoring exec alertmanager-kps-alertmanager-0 -c alertmanager -- \
+  amtool alert query --alertmanager.url=http://localhost:9093
+```
+- Sau ~30 s (`groupWait`): tin `[FIRING:1] SlackTest` màu vàng trong channel.
+- Alert thêm bằng tay không có giờ kết thúc → Alertmanager coi là hết sau `resolve_timeout` (5 phút) → tin
+  `[RESOLVED] SlackTest` màu xanh (gửi ở lần `groupInterval` kế tiếp, tối đa thêm 5 phút).
+- Thử thêm 1 alert `severity=info`: **không** có tin Slack (route chỉ nhận warning/critical).
+
+### 7. Thử sự cố thật: OpenEMR ngừng (mất OpenEMR ~3 phút)
+
+```bash
+date -u +%T; kubectl -n openemr scale deployment openemr --replicas 0
+```
+Theo dõi trang Prometheus → Alerts: `OpenEMRDown` `pending` (≤ 15 s, lần probe kế) → `firing` sau 1 phút.
+`OpenEMRNotReady` pending → firing sau 2 phút. Trang Alertmanager (19093): `OpenEMRDown` hiện, `OpenEMRNotReady`
+**không** hiện (bật bộ lọc **Inhibited** mới thấy) → Slack chỉ nhận 1 tin `[FIRING:1] OpenEMRDown` màu đỏ.
+
+Khi đã có tin Slack:
+```bash
+date -u +%T; kubectl -n openemr scale deployment openemr --replicas 1
+kubectl -n openemr rollout status deployment openemr
+```
+Kỳ vọng: probe về 1 → alert về `inactive` → tin `[RESOLVED] OpenEMRDown` màu xanh (chờ tối đa `groupInterval`
+5 phút sau khi hết).
+
+Ghi các mốc giờ vào bảng kết quả: scale 0 → firing (Prometheus) → tin Slack → scale 1 → resolved.
+
+### Kết quả
+
+| Hạng mục | Kết quả |
+|---|---|
+| Exporter MariaDB throttle trước → sau | 0.28 → |
+| Rule nạp được (promtool / API) | |
+| Tin test từ `curl` / `amtool` (firing, resolved) | |
+| Alert `info` có lên Slack không | |
+| Thử OpenEMR: scale 0 → `OpenEMRDown` firing → tin Slack → resolved | |
+| `OpenEMRNotReady` bị inhibit | |
+
+### Gỡ (nếu cần)
+
+```bash
+kubectl delete -f monitoring/alerting/slack.yaml      # hết gửi Slack, alert vẫn hiện trên UI
+kubectl delete -f monitoring/alerting/rules.yaml      # bỏ 17 rule
+kubectl -n monitoring delete secret slack-webhook
+```
+URL webhook lộ ra ngoài: vào trang app Slack → Incoming Webhooks → **Revoke** URL cũ, tạo URL mới, tạo lại Secret.
+
+### Commit
+
+```bash
+cd ~/hospital-platform
+git add database/cluster-values.yaml monitoring/kps-values.yaml monitoring/alerting/ README.md docs/02-monitoring.md
+git commit -m "Add alert rules and Slack notifications"
 git push
 ```
