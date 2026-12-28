@@ -1993,8 +1993,22 @@ Trong lúc chờ, theo dõi và ghi giờ các mốc dưới đây. Cột "Khi n
 | Postgres: pod trên node tắt, failover (nếu primary) | CNPG **tự failover** `pg-2` → `pg-1`: không có primary 09:30:30 → 09:31:45 (~75 s) < `for` 2 m → `PostgresNoPrimary` không bắn (tự lành trước khi báo). `PostgresInstancesMissing` firing 09:36:00 |
 | OpenEMR UP lại (dashboard / Slack resolved) | UP lại 09:31:13 sau khi DNS hết treo |
 | Alert có sẵn của chart (tên, giờ) | ~30 alert pending từ ~09:31 (`TargetDown`, `KubeNodeNotReady`, `KubeNodeUnreachable`, `KubePodNotReady`, `KubeStatefulSetReplicasMismatch`, `KubeDaemonSetMisScheduled`, `KubePdbNotEnoughHealthyPods`...), `for` 10-15 m |
-| Số tin Slack của bài 4, lỗi gửi | (điền sau khi bật node) |
-| Không mất dữ liệu (`ha_probe` ≥ `ok`) | (điền sau khi bật node) |
+| Số tin Slack của bài 4, lỗi gửi | 8 → 21 (13 tin: firing + resolved của alert 2e và các alert có sẵn kịp firing trước khi bật node), 0 lỗi |
+| Không mất dữ liệu (`ha_probe` ≥ `ok`) | User kiểm tra K2 trước khi dọn; sau bật node 3 pod MariaDB cùng GTID `0-10-10539`, 2 replica chép từ `mariadb-0`, Longhorn 11 healthy. Postgres: `pg-2` quay về **kẹt `0/1`** (xem dưới) |
+
+**Sau khi bật node: `pg-2` kẹt `0/1`** (`PostgresInstanceDown` critical firing). Log: `streaming WAL from primary`
+nhưng `the database system is not yet accepting connections`. `pg_controldata` của `pg-2` ghi `Minimum recovery ending
+location: 0/A1000028`, còn primary `pg-1` mới ghi tới `0/A1000000` (`kubectl cnpg status`). Replica chỉ mở cho đọc khi
+đã chạy WAL tới điểm đó (điểm "nhất quán"), mà primary **không có ai ghi** (Odoo, Fineract scale 0) nên WAL không tiến →
+chờ mãi. Sửa: bắt primary sinh thêm WAL:
+```bash
+kubectl cnpg psql pg -n databases -- -c 'CHECKPOINT' -c 'SELECT pg_switch_wal()'
+kubectl -n databases get pods -w          # pg-2 thành 1/1 rồi Ctrl+C
+```
+- `kubectl cnpg psql pg`: mở `psql` vào **primary** của cluster `pg` (plugin tự tìm pod), bằng user `postgres`.
+  Sau `--` là tham số cho `psql`; mỗi `-c` chạy 1 câu.
+- `CHECKPOINT`: ghi 1 bản ghi checkpoint vào WAL. `pg_switch_wal()`: đóng file WAL hiện tại, sang file mới → LSN vượt
+  `0/A1000028`.
 
 **Bài học 2f:**
 - Mất 1 node làm **cả cluster** chập chờn ~45 s dù app không nằm trên đó: 1 trong 2 pod CoreDNS ở node chết, Service DNS
