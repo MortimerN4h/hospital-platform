@@ -1692,16 +1692,101 @@ Kỳ vọng: probe về 1 → alert về `inactive` → tin `[RESOLVED] OpenEMRD
 
 Ghi các mốc giờ vào bảng kết quả: scale 0 → firing (Prometheus) → tin Slack → scale 1 → resolved.
 
+### 8. Thử thêm các rule khác
+
+Mỗi bài: gây lỗi → chờ (cột "Chờ" = `for` + chu kỳ tính rule) → xem tin Slack → khôi phục → tin RESOLVED. Làm
+**từng bài một**, khôi phục xong mới sang bài sau. Không bài nào làm mất dữ liệu. Trước khi làm, xem primary hiện tại
+(lệnh dưới giả sử MariaDB primary = `mariadb-0`, Postgres primary = `pg-2`; nếu khác thì đổi tên pod sang 1 replica):
+```bash
+kubectl -n mariadb get mariadb mariadb -o jsonpath='{.status.currentPrimary}{"\n"}'
+kubectl -n databases get cluster pg -o jsonpath='{.status.currentPrimary}{"\n"}'
+```
+
+| Bài | Rule kỳ vọng (severity) | Gây lỗi | Chờ | Khôi phục |
+|---|---|---|---|---|
+| 8a | `MariaDBReplicationBroken` (warning), sau đó `MariaDBReplicasMissing` (warning) | Dừng chép trên replica `mariadb-1` | ~2-3 m / ~5-6 m | `START SLAVE` |
+| 8b | `PostgresInstanceDown` (critical), sau đó `PostgresInstancesMissing` (warning) | Fence replica `pg-3` (Postgres dừng, pod vẫn chạy) | ~1-2 m / ~5-6 m | Bỏ fence |
+| 8c | `LonghornVolumeDegraded` (warning) | Đòi volume `openemr-sites` 4 bản sao trên 3 node | ~15-16 m | Trả về 3 |
+| 8d | `OpenEMRProbeMissing` (warning) | Xoá 2 `Probe` của OpenEMR | ~10 m | Apply lại file probe |
+
+**8a. Dừng chép trên 1 replica MariaDB:**
+```bash
+kubectl -n mariadb exec mariadb-1 -c mariadb -- sh -c 'mariadb -uroot -p"$MARIADB_ROOT_PASSWORD" -e "STOP SLAVE"'
+# chờ tin Slack, rồi khôi phục:
+kubectl -n mariadb exec mariadb-1 -c mariadb -- sh -c 'mariadb -uroot -p"$MARIADB_ROOT_PASSWORD" -e "START SLAVE"'
+kubectl -n mariadb exec mariadb-1 -c mariadb -- sh -c 'mariadb -uroot -p"$MARIADB_ROOT_PASSWORD" -e "SHOW SLAVE STATUS\G"' | grep -E 'Running:|Behind'
+```
+- `STOP SLAVE`: dừng cả 2 luồng chép (IO: kéo binlog từ primary; SQL: chạy lại binlog đó) → `slave_io_running` và
+  `slave_sql_running` = 0. Primary vẫn ghi bình thường, OpenEMR không ảnh hưởng.
+- `$MARIADB_ROOT_PASSWORD` trong nháy đơn → đọc **trong container**, không lộ trên bastion (như 1c).
+- Pod `mariadb-1` sẽ **NotReady** (agent readiness kiểm tra luồng chép) → bình thường.
+- **Khôi phục trong vòng 30 phút**: quá `errorDurationThreshold` 30m, operator coi replica hỏng và dựng lại từ
+  backup (mất thời gian, không mất dữ liệu).
+- Nếu operator tự `START SLAVE` lại trước 2 phút thì không có alert. Đó cũng là kết quả, ghi vào bảng.
+- Khôi phục đúng: 2 dòng `Running: Yes`, `Seconds_Behind_Master: 0`.
+
+**8b. Fence 1 replica Postgres:**
+```bash
+kubectl cnpg fencing on pg 3 -n databases
+kubectl -n databases get cluster pg -o jsonpath='{.metadata.annotations.cnpg\.io/fencedInstances}{"\n"}'   # phải ra ["pg-3"]
+kubectl -n databases get pod -l cnpg.io/cluster=pg
+# chờ tin Slack, rồi khôi phục:
+kubectl cnpg fencing off pg 3 -n databases
+kubectl cnpg status pg -n databases | head -30
+```
+- `fencing on pg 3`: số `3` = số thứ tự instance (pod `pg-3`). CNPG dừng Postgres trong pod `pg-3` nhưng **giữ pod và PVC** (dùng khi cần điều tra 1 instance mà không
+  để operator dựng lại nó). Thực chất là thêm annotation `cnpg.io/fencedInstances` vào object `Cluster`.
+- Exporter trong pod vẫn chạy nhưng không nối được Postgres → `cnpg_collector_up` = 0 → `PostgresInstanceDown`.
+  Instance lỗi không còn `== 1` → đếm còn 2 < 3 → `PostgresInstancesMissing`.
+- Odoo/Fineract dùng `pg-rw` (primary `pg-2`) → không ảnh hưởng.
+- Khôi phục đúng: 3 pod `1/1`, status có 2 replica `streaming`.
+
+**8c. Volume Longhorn degraded:**
+```bash
+V=$(kubectl -n openemr get pvc openemr-sites -o jsonpath='{.spec.volumeName}'); echo "$V"
+kubectl -n longhorn-system patch volumes.longhorn.io "$V" --type merge -p '{"spec":{"numberOfReplicas":4}}'
+kubectl -n longhorn-system get volumes.longhorn.io "$V" -o jsonpath='{.status.robustness}{"\n"}'
+# chờ tin Slack (~15 phút), rồi khôi phục:
+kubectl -n longhorn-system patch volumes.longhorn.io "$V" --type merge -p '{"spec":{"numberOfReplicas":3}}'
+kubectl -n longhorn-system get volumes.longhorn.io "$V" -o jsonpath='{.status.robustness}{"\n"}'
+```
+- `spec.volumeName` của PVC = tên volume Longhorn (`pvc-...`).
+- Đòi 4 bản sao, nhưng setting `replica-soft-anti-affinity` = `false` (mặc định: 2 bản sao không được nằm cùng
+  node) → bản thứ 4 không có chỗ → volume `degraded` mãi, dù 3 bản sao cũ vẫn khoẻ. An toàn hơn xoá 1 bản sao thật.
+- Rule có `for: 15m` (rebuild bình thường mất vài phút, không muốn báo). Muốn nhanh thì làm bài này song song với 8d.
+- Khôi phục đúng: `robustness` về `healthy`.
+
+**8d. Mất probe OpenEMR:**
+```bash
+kubectl -n monitoring delete probe openemr-live openemr-ready
+# chờ tin Slack (~10 phút), rồi khôi phục:
+kubectl apply -f monitoring/targets/openemr-probe.yaml
+```
+- Xoá `Probe` → Prometheus ngừng probe → series `probe_success` **không có giá trị mới**. Prometheus vẫn coi giá trị
+  cũ là còn hiệu lực thêm 5 phút (staleness) rồi mới coi là mất → `absent()` đúng → thêm `for` 5 m = ~10 phút.
+- Bài này cho thấy vì sao cần rule `absent()`: không có nó thì mất giám sát OpenEMR mà **không ai biết**
+  (`OpenEMRDown` dựa trên `probe_success == 0`, không có series thì không bao giờ bắn).
+
+**Không thử được an toàn** (ghi để biết): `MariaDBNoPrimary`/`PostgresNoPrimary` (xoá pod primary thì failover
+thường xong trước 2 phút → không bắn; muốn thấy phải chạy lại bài 4 của 1e, sẽ làm ở 2f), `MariaDBMultiplePrimaries`
+(split-brain), `MariaDBDown` (tắt mysqld = pod chết), `*ReplicationLag` (cần ghi rất nhiều), `LonghornVolumeFaulted`
+(mất hết bản sao), `LonghornNodeStorageLow` (phải lấp đầy đĩa).
+
 ### Kết quả
 
 | Hạng mục | Kết quả |
 |---|---|
-| Exporter MariaDB throttle trước → sau | 0.28 → |
-| Rule nạp được (promtool / API) | |
-| Tin test từ `curl` / `amtool` (firing, resolved) | |
-| Alert `info` có lên Slack không | |
-| Thử OpenEMR: scale 0 → `OpenEMRDown` firing → tin Slack → resolved | |
-| `OpenEMRNotReady` bị inhibit | |
+| Exporter MariaDB throttle trước → sau | 0.28 → 0 (`helm upgrade mariadb` revision 7); `CPUThrottlingHigh` của exporter hết |
+| Rule nạp được (promtool / API) | promtool `SUCCESS: 17 rules`; API: openemr 3, mariadb 7, postgresql 4, longhorn 3, tất cả `inactive`/`ok` (ngay sau apply 3 nhóm `unknown` = chưa tính lần nào, ~30 s sau hết) |
+| Cấu hình Alertmanager sinh ra | `helm upgrade kps` revision 3; route `monitoring/slack/slack` chỉ có matcher `severity=~"warning\|critical"` (không có `namespace`); `alertmanager_config_last_reload_successful` = 1 |
+| Tin test từ `curl` / `amtool` (firing, resolved) | `curl` → `ok`; `SlackTest` firing 04:46:27, resolved 04:51:27 (đúng `resolve_timeout` 5 m) |
+| Alert `info` có lên Slack không | Không (`CPUThrottlingHigh` info vẫn có trên UI, Slack không nhận) |
+| Thử OpenEMR: scale 0 → `OpenEMRDown` firing → tin Slack → resolved | probe 0 lúc 04:49:30 → pending 04:49:45 → firing 04:50:45 (`for` 1 m) → tin Slack đỏ; scale 1 → probe 1 lúc 04:53:00 → tin RESOLVED xanh (resolved 04:52:40) |
+| `OpenEMRNotReady` bị inhibit | Có: firing trong Prometheus 04:51:45-04:52:30 nhưng không có tin Slack. Alertmanager đếm 4 tin Slack (SlackTest + OpenEMRDown, mỗi cái firing + resolved), 0 lỗi |
+| 8a MariaDB `STOP SLAVE` | |
+| 8b Postgres fence `pg-3` | |
+| 8c Longhorn degraded | |
+| 8d Mất probe OpenEMR | |
 
 ### Gỡ (nếu cần)
 
