@@ -24,7 +24,8 @@ hospital-platform/
 ├── README.md              # file này: tổng quan + lộ trình
 ├── docs/
 │   ├── 01-deploy.md       # phase 1, từng bước (1a-1e)
-│   └── 02-monitoring.md   # phase 2, monitoring (2a-2f)
+│   ├── 02-monitoring.md   # phase 2, monitoring (2a-2f)
+│   └── 03-logging.md      # phase 3, logging: Loki và ELK (3a-3h)
 ├── database/              # mariadb-operator + cluster MariaDB (bước 1b, 1c)
 ├── helm/openemr/          # Helm chart tự viết cho OpenEMR (bước 1d)
 ├── tests/watcher.yaml     # pod theo dõi khi test HA (bước 1e)
