@@ -1,0 +1,38 @@
+// Grafana Alloy config for the Deployment "alloy-events" (step 3c). Exactly ONE pod in the cluster:
+// Events come from the API server, not from a node, so a DaemonSet would store every event 3 times.
+// Loaded by:  helm ... --set-file alloy.configMap.content=logging/alloy/events.alloy
+
+// Watch Event objects in every namespace and write each one as a log line (logfmt).
+// Labels added by the component: job, namespace (of the object), instance.
+// On start it lists the events still kept by the API server (TTL 1h). The pod has no PVC, so after the pod is
+// re-created events of the last hour may be sent again (duplicates), but nothing is lost if it was down < 1h.
+loki.source.kubernetes_events "events" {
+	job_name   = "integrations/kubernetes/eventhandler" // default "loki.source.kubernetes_events"
+	log_format = "logfmt"                               // default "logfmt"; "json" also possible
+	forward_to = [loki.process.events.receiver]
+}
+
+loki.process "events" {
+	forward_to = [loki.write.loki.receiver]
+
+	// Promote 2 fields to labels; few values each: type (Normal/Warning), kind (Pod, Node, PersistentVolumeClaim...).
+	stage.logfmt {
+		mapping = {
+			"type" = "type",
+			"kind" = "kind",
+		}
+	}
+
+	stage.labels {
+		values = {
+			type = "",
+			kind = "",
+		}
+	}
+}
+
+loki.write "loki" {
+	endpoint {
+		url = "http://loki.logging.svc.cluster.local:3100/loki/api/v1/push"
+	}
+}

@@ -1,0 +1,162 @@
+// Grafana Alloy config for the DaemonSet "alloy" (step 3c). One pod per node.
+// Reads container logs (/var/log/pods) and journald (rke2-server / rke2-agent) of ITS OWN node,
+// adds labels, drops noise, masks passwords, pushes to Loki.
+// Loaded by:  helm ... --set-file alloy.configMap.content=logging/alloy/logs.alloy
+// Check:      alloy validate logging/alloy/logs.alloy
+//
+// Pipeline (each block is a "component"; output of one feeds the next):
+//   discovery.kubernetes -> discovery.relabel -> local.file_match -> loki.source.file -> loki.process -> loki.write
+//   loki.source.journal ------------------------------------------------------------> loki.process -> loki.write
+
+// ---------------------------------------------------------------- 1. Which pods run on this node?
+discovery.kubernetes "pods" {
+	role = "pod"
+
+	selectors {
+		role = "pod"
+		// HOSTNAME = node name (the chart sets it from spec.nodeName). Without this filter every Alloy
+		// would watch all pods of the cluster, but can only read the files of its own node.
+		field = "spec.nodeName=" + sys.env("HOSTNAME")
+	}
+}
+
+// ---------------------------------------------------------------- 2. Labels + file path for each container
+discovery.relabel "pods" {
+	targets = discovery.kubernetes.pods.targets
+
+	// MongoDB writes ~720 MiB/day of connection logs and no app uses it (3a, decision 1).
+	rule {
+		source_labels = ["__meta_kubernetes_namespace"]
+		regex         = "mongodb"
+		action        = "drop"
+	}
+
+	// Few labels with few values (3b: cardinality). Everything else stays in the log line.
+	rule {
+		source_labels = ["__meta_kubernetes_namespace"]
+		target_label  = "namespace"
+	}
+
+	rule {
+		source_labels = ["__meta_kubernetes_pod_name"]
+		target_label  = "pod"
+	}
+
+	rule {
+		source_labels = ["__meta_kubernetes_pod_container_name"]
+		target_label  = "container"
+	}
+
+	rule {
+		source_labels = ["__meta_kubernetes_pod_node_name"]
+		target_label  = "node"
+	}
+	// app = label app.kubernetes.io/name, or label "app" when the first one is missing.
+	rule {
+		source_labels = ["__meta_kubernetes_pod_label_app_kubernetes_io_name", "__meta_kubernetes_pod_label_app"]
+		separator     = ";"
+		regex         = "^;*([^;]+);*.*$"
+		target_label  = "app"
+	}
+
+	// File path: /var/log/pods/<namespace>_<pod>_<uid>/<container>/*.log
+	rule {
+		source_labels = ["__meta_kubernetes_pod_uid", "__meta_kubernetes_pod_container_name"]
+		separator     = "/"
+		target_label  = "__path__"
+		replacement   = "/var/log/pods/*$1/*.log"
+	}
+	// Static pods (etcd, kube-apiserver, kube-proxy...): the directory uses the config hash, not the uid
+	// of the mirror pod we see in the API (3c). This rule overwrites __path__ only when the annotation exists.
+	rule {
+		source_labels = ["__meta_kubernetes_pod_annotation_kubernetes_io_config_hash", "__meta_kubernetes_pod_container_name"]
+		separator     = "/"
+		regex         = "(.+)/(.+)"
+		target_label  = "__path__"
+		replacement   = "/var/log/pods/*$1/$2/*.log"
+	}
+}
+
+// ---------------------------------------------------------------- 3. Expand the glob into real files
+local.file_match "pods" {
+	path_targets = discovery.relabel.pods.output
+}
+
+// ---------------------------------------------------------------- 4. Tail the files
+loki.source.file "pods" {
+	targets    = local.file_match.pods.targets
+	forward_to = [loki.process.pods.receiver]
+	// Read position of every file is saved in --storage.path (hostPath /var/lib/alloy):
+	// after an Alloy restart it continues where it stopped instead of re-sending whole files.
+	tail_from_end = false // default false: a file seen for the first time is read from the beginning
+}
+
+// ---------------------------------------------------------------- 5. Process each line
+loki.process "pods" {
+	forward_to = [loki.write.loki.receiver]
+
+	// CRI format: "<time> <stdout|stderr> <P|F> <message>" -> keep only the message, use <time> as the
+	// timestamp, add label "stream", join P fragments (lines > 16 KiB) into one line.
+	stage.cri { }
+
+	// loki.source.file adds label "filename" (full path, changes with every pod): not useful, drop it.
+	stage.label_drop {
+		values = ["filename"]
+	}
+
+	// OpenEMR: ~1000 health check lines/hour (blackbox, readiness curl, liveness), 100% of its log (3a, decision 2).
+	stage.match {
+		selector            = "{namespace=\"openemr\", container=\"openemr\"} |= \"GET /meta/health/\""
+		action              = "drop"
+		drop_counter_reason = "healthcheck"
+	}
+
+	// Mask secrets: only the captured group (the value) is replaced.
+	//   password=abc  password: "abc"  "password":"abc"  pwd=abc  token=abc  secret=abc
+	stage.replace {
+		expression = `(?i)(?:password|passwd|pwd|secret|token)["']?\s*[:=]\s*["']?([^\s"',;&]+)`
+		replace    = "****"
+	}
+	//   CREATE USER ... IDENTIFIED BY 'abc'  (seen in mariadb-operator status/logs, phase 1)
+	stage.replace {
+		expression = `(?i)identified by\s+(?:password\s+)?'([^']*)'`
+		replace    = "****"
+	}
+}
+
+// ---------------------------------------------------------------- 6. journald of the node
+loki.relabel "journal" {
+	forward_to = []
+
+	// Keep only RKE2 itself; the rest (ssh, cron, snap...) is not about the cluster.
+	rule {
+		source_labels = ["__journal__systemd_unit"]
+		regex         = "rke2-(server|agent)\\.service"
+		action        = "keep"
+	}
+
+	rule {
+		source_labels = ["__journal__systemd_unit"]
+		target_label  = "unit"
+	}
+
+	rule {
+		source_labels = ["__journal__hostname"]
+		target_label  = "node"
+	}
+}
+
+loki.source.journal "journal" {
+	// path = "" (default): /var/log/journal/<machine-id>, needs /etc/machine-id mounted from the node.
+	max_age       = "12h" // default 7h: on first start read at most the last 12 hours
+	relabel_rules = loki.relabel.journal.rules
+	labels        = {job = "journal"}
+	forward_to    = [loki.write.loki.receiver]
+}
+
+// ---------------------------------------------------------------- 7. Send to Loki
+loki.write "loki" {
+	endpoint {
+		url = "http://loki.logging.svc.cluster.local:3100/loki/api/v1/push"
+	}
+}

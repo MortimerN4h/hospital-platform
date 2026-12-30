@@ -56,8 +56,8 @@ flowchart LR
 | Bước | Nội dung |
 |---|---|
 | 3a | Lý thuyết + xem log thật trên node, đo lượng log để tính dung lượng |
-| **3b** | Cài Loki (SingleBinary) + thêm datasource Loki vào Grafana |
-| 3c | Cài Alloy: thu log pod, journald, Events; gắn nhãn, lọc nhiễu, che mật khẩu |
+| 3b | Cài Loki (SingleBinary) + thêm datasource Loki vào Grafana |
+| **3c** | Cài Alloy: thu log pod, journald, Events; gắn nhãn, lọc nhiễu, che mật khẩu |
 | 3d | LogQL trên Grafana; thêm ô log vào dashboard 2f |
 | 3e | Cài ECK operator, Elasticsearch 1 node + Kibana |
 | 3f | Filebeat → Logstash → Elasticsearch; Kibana: data view, KQL |
@@ -632,17 +632,17 @@ kubectl describe node rke2-master | grep -A6 'Allocated resources'
 
 | Kiểm tra | Kỳ vọng | Thực tế |
 |---|---|---|
-| `loki-0` | `2/2 Running` trên `rke2-master` | |
-| PVC `storage-loki-0` | 5Gi, `longhorn-db`, `Bound` | |
-| `/ready`, version | `ready`, `3.6.21` | |
-| Push 2 dòng | 204, 204 | |
-| `{job="manual"}` / `\|= "DB"` | 2 stream / 1 stream | |
-| `up{namespace="logging"}` | 1 | |
-| `loki_ingester_memory_streams` | 2 | |
-| kps revision, Grafana pod | 4, không restart | |
-| Datasource Loki Test + Explore | OK, thấy 2 dòng | |
-| RAM `loki` / sidecar | | |
-| Master request CPU / RAM | ~1495m / ~5560Mi | |
+| `loki-0` | `2/2 Running` trên `rke2-master` | `2/2 Running` trên `rke2-master`, restart 0 |
+| PVC `storage-loki-0` | 5Gi, `longhorn-db`, `Bound` | đúng |
+| `/ready`, version | `ready`, `3.6.21` | `ready`, `3.6.21`. Trang gốc `/` trả 404: Loki không có UI, xem log qua Grafana |
+| Push 2 dòng | 204, 204 | 204, 204 (`loki_distributor_lines_received_total` = 2) |
+| `{job="manual"}` / `\|= "DB"` | 2 stream / 1 stream | 2 / 1 |
+| `up{namespace="logging"}` | 1 | 1 (job `logging/loki`) |
+| `loki_ingester_memory_streams` | 2 | 2 (`tenant="fake"`) |
+| kps revision, Grafana pod | 4, không restart | 4 (30/12 04:31 UTC), pod Grafana giữ nguyên |
+| Datasource Loki Test + Explore | OK, thấy 2 dòng | OK |
+| RAM `loki` / sidecar | | 69Mi / 71Mi (CPU 4m / 1m) |
+| Master request CPU / RAM | ~1495m / ~5560Mi | 1495m (74%) / 5560Mi (71%) |
 
 Tắt các port-forward (Ctrl+C) khi xong. Hai dòng `job="manual"` để nguyên, 7 ngày sau tự bị xoá (thử retention).
 
@@ -660,5 +660,354 @@ Bỏ mục Loki trong `grafana.additionalDataSources` của `monitoring/kps-valu
 cd ~/hospital-platform
 git add logging/loki-values.yaml monitoring/kps-values.yaml docs/03-logging.md README.md
 git commit -m "Add Loki and Grafana datasource"
+git push
+```
+
+---
+
+## 3c. Thu log bằng Grafana Alloy
+
+Mục tiêu: mọi log container (trừ MongoDB), log `rke2-server`/`rke2-agent` trong journald và mọi Event của K8s
+**tự chảy vào Loki** vài giây sau khi được ghi. Health check của OpenEMR bị bỏ, mật khẩu bị che **trước khi**
+rời node. Cuối bước này, xoá pod thì log vẫn còn: giới hạn số 2 của `kubectl logs` ở 3a không còn nữa.
+
+### Alloy là gì
+
+- **Grafana Alloy** là collector của Grafana. Nó thay **Promtail** (agent log cũ của Loki, đã dừng phát triển) và
+  Grafana Agent. Cùng 1 binary thu được log, metrics, trace (OpenTelemetry). Ở đây chỉ dùng phần log.
+- Cấu hình viết bằng **cú pháp Alloy** (file `.alloy`), gồm các **component** nối thành đồ thị:
+  ```alloy
+  loki.source.file "pods" {                      // <loại component> "<tên tự đặt>" {
+    targets    = local.file_match.pods.targets    //   tham số = giá trị, hoặc THAM CHIẾU tới output component khác
+    forward_to = [loki.process.pods.receiver]     //   đẩy log sang component kế tiếp
+  }
+  ```
+  Tham chiếu `local.file_match.pods.targets` nghĩa là "dùng output `targets` của component `local.file_match`
+  tên `pods`". Output đổi (ví dụ có pod mới) thì component phía sau tự cập nhật. Giống ý tưởng operator: khai báo
+  trạng thái mong muốn, Alloy tự giữ cho đúng.
+- Có **giao diện web** (cổng 12345) vẽ đồ thị component, xem từng component đang làm gì. Rất tiện để học và gỡ lỗi.
+
+### Kiến trúc
+
+```mermaid
+flowchart LR
+  subgraph each[Mỗi node: DaemonSet alloy]
+    DK[discovery.kubernetes<br/>pod trên node này] --> DR[discovery.relabel<br/>nhãn + đường dẫn file]
+    DR --> FM[local.file_match] --> SF[loki.source.file<br/>tail file]
+    SF --> PR[loki.process<br/>cri, bỏ health check,<br/>che mật khẩu]
+    SJ[loki.source.journal<br/>rke2-server/agent] --> W1[loki.write]
+    PR --> W1
+  end
+  subgraph one[Deployment alloy-events: 1 pod]
+    EV[loki.source.kubernetes_events] --> PE[loki.process<br/>nhãn type, kind] --> W2[loki.write]
+  end
+  API[kube-apiserver] --> DK & EV
+  W1 & W2 --> L[(Loki)]
+```
+
+- **2 release của cùng 1 chart** `grafana/alloy`, mỗi release 1 file values + 1 file config:
+
+| Release | Kiểu | Đọc | File |
+|---|---|---|---|
+| `alloy` | **DaemonSet** (1 pod/node, cả 3 node) | file log của node mình + journald | [`logs-values.yaml`](../logging/alloy/logs-values.yaml), [`logs.alloy`](../logging/alloy/logs.alloy) |
+| `alloy-events` | **Deployment** 1 pod (worker) | Events qua API | [`events-values.yaml`](../logging/alloy/events-values.yaml), [`events.alloy`](../logging/alloy/events.alloy) |
+
+- Vì sao Events không đặt trong DaemonSet? Event đến từ API server, không gắn với node. 3 pod cùng đọc thì mỗi Event
+  bị lưu **3 lần**. Pod log thì ngược lại: file chỉ nằm trên node chạy pod, nên **mỗi node phải có 1 Alloy**.
+
+### Đọc config `logs.alloy`
+
+File có comment từng khối. Các điểm chính:
+
+**1. Chỉ nhìn pod trên node mình.** `discovery.kubernetes` hỏi API danh sách pod, lọc
+`spec.nodeName=<node>`. Chart đặt biến môi trường `HOSTNAME` = tên node (`fieldRef: spec.nodeName`).
+
+**2. Relabel: từ metadata của pod ra nhãn Loki.** Discovery trả về mỗi container 1 "target" với hàng chục nhãn tạm
+`__meta_kubernetes_...`. Rule `discovery.relabel` chọn ra nhãn giữ lại (nhãn bắt đầu bằng `__` bị bỏ ở cuối):
+
+| Nhãn | Lấy từ | Ví dụ |
+|---|---|---|
+| `namespace` | namespace của pod | `openemr` |
+| `pod` | tên pod | `openemr-546d8b8774-8qn76` |
+| `container` | tên container | `openemr` |
+| `node` | node chạy pod | `rke2-worker` |
+| `app` | nhãn pod `app.kubernetes.io/name`, không có thì `app` | `openemr`, `loki` |
+| `stream` | do `stage.cri` thêm | `stdout` / `stderr` |
+| `job="journal"`, `unit`, `node` | journald | `unit="rke2-agent.service"` |
+| `job`, `namespace`, `type`, `kind`, `instance` | Events | `type="Warning"`, `kind="Pod"` |
+
+Rule `action = "drop"` cho `namespace="mongodb"` bỏ hẳn target đó: Alloy không mở file của MongoDB.
+
+**3. Đường dẫn file, và bẫy static pod.** Từ uid + tên container, rule ghép ra
+`__path__ = /var/log/pods/*<uid>/<container>/*.log`. Nhưng **static pod** (etcd, kube-apiserver, kube-proxy... do
+RKE2 tạo từ file manifest trên node) có 2 id khác nhau:
+```bash
+kubectl -n kube-system get pod kube-proxy-rke2-worker \
+  -o jsonpath='uid:  {.metadata.uid}{"\n"}hash: {.metadata.annotations.kubernetes\.io/config\.hash}{"\n"}'
+ssh -i ~/.ssh/devops-rke2 ubuntu@172.31.8.210 'sudo ls /var/log/pods | grep kube-proxy'
+```
+Kết quả 30/12:
+```
+uid:  4daebf38-0a29-4363-8a52-ce6f63970e2f
+hash: 89d8d9a035664f044222020bd5d32421
+kube-system_kube-proxy-rke2-worker_89d8d9a035664f044222020bd5d32421
+```
+Pod ta thấy qua API chỉ là **mirror pod** (bản sao để hiển thị). Thư mục log dùng **hash** của file manifest. Rule thứ
+hai ghi đè `__path__` bằng annotation `kubernetes.io/config.hash` khi annotation có mặt. Thiếu rule này thì toàn bộ
+log control plane bị bỏ sót mà không báo lỗi gì.
+
+**4. `loki.process`: xử lý từng dòng, theo thứ tự.**
+- `stage.cri`: tách định dạng CRI (3a). Giữ nội dung, lấy timestamp của containerd làm thời gian của dòng, thêm nhãn
+  `stream`, ghép các mảnh `P` thành 1 dòng.
+- `stage.label_drop "filename"`: `loki.source.file` tự thêm nhãn `filename` (đường dẫn đầy đủ, đổi theo từng pod).
+  Bỏ đi cho đỡ thừa.
+- `stage.match` + `action = "drop"`: bỏ dòng khớp selector LogQL `{namespace="openemr", container="openemr"} |= "GET /meta/health/"`.
+  Đếm vào metric `loki_process_dropped_lines_total{reason="healthcheck"}`.
+- `stage.replace`: regex có **nhóm bắt** `(...)`. Chỉ phần nằm trong nhóm bị thay bằng `****`, nên tên trường vẫn
+  còn, dễ đọc. Hai regex: `password=`, `"password":`, `pwd`, `token`, `secret`, và `IDENTIFIED BY '...'` (câu SQL
+  đã làm lộ mật khẩu ở phase 1).
+
+**5. Vị trí đọc (positions).** Alloy ghi lại "đã đọc tới byte thứ mấy của file nào" vào `--storage.path`. Chart mặc
+định để ở `/tmp/alloy` trong container, pod restart là mất, và Alloy **gửi lại cả file** (log trùng). Ta mount
+hostPath `/var/lib/alloy` của node vào đó.
+
+**6. journald.** `loki.source.journal` để `path` mặc định, tức đọc journal của máy đang chạy:
+`/var/log/journal/<machine-id>/`. Container phải thấy `/etc/machine-id` của node mới biết thư mục nào, nên ta mount
+thêm file này. Rule `keep` chỉ giữ 2 unit `rke2-server.service`, `rke2-agent.service`.
+
+**Đã kiểm chứng trước** (trên bastion, binary Alloy v1.23.0):
+- `alloy validate` cả 2 file: OK.
+- Chạy thử đoạn `loki.process` trên 1 file CRI mẫu 7 dòng, đẩy ra `loki.echo` (in ra màn hình): còn 5 dòng.
+  Dòng health check bị bỏ; `password=****`, `"password":"****"`, `"token": "****"`, `IDENTIFIED BY '****'`; mảnh
+  `P` 16 384 ký tự + `F` ghép thành 1 dòng 16 388 ký tự; nhãn `filename` đã bỏ, có `stream`.
+
+### Các quyết định
+
+| # | Quyết định | Lý do |
+|---|---|---|
+| 1 | Đọc **file** `/var/log/pods` (`loki.source.file`), không dùng `loki.source.kubernetes` | Cách kia kéo log qua API server → kubelet, giống `kubectl logs`: tốn tải API, và node chết là hết. Đọc file là cách chuẩn, Filebeat ở 3f cũng làm vậy |
+| 2 | Nhãn: `namespace, pod, container, node, app, stream` | Đủ để chọn stream, ít giá trị (3b: cardinality). IP, user, mã lỗi để trong nội dung |
+| 3 | Bỏ `mongodb`, bỏ health check OpenEMR, che mật khẩu **ở collector** | Quyết định 3a. Lọc ở nguồn thì không tốn băng thông, không tốn đĩa Loki, mật khẩu không bao giờ tới Loki |
+| 4 | Positions trên hostPath `/var/lib/alloy` | Restart Alloy không gửi trùng |
+| 5 | Events: Deployment 1 pod riêng, trên worker | Không trùng lặp. Worker chết thì pod sang worker kia và đọc lại Events còn trong API (TTL 1h): mất tối đa vài phút, có thể trùng vài dòng. Không đặt master vì RAM master đã 71% |
+| 6 | Image chạy **root**, `/var/log` mount read-only | `/var/log/pods` chỉ root đọc được (3a). Read-only: Alloy không sửa/xoá được log của node |
+| 7 | `serviceMonitor.enabled: true` | Metrics Alloy (dòng đã đọc, đã gửi, đã bỏ, lỗi gửi) vào Prometheus, dùng ở 3h |
+| 8 | 20m/128Mi (DaemonSet), 10m/96Mi (events), + config-reloader 10m/50Mi | Lưu lượng nhỏ (~7 MiB/ngày). Master tăng ~30m CPU, ~178Mi RAM request |
+
+### 0. Chuẩn bị
+
+```bash
+cd ~/hospital-platform
+kubectl -n logging get pod
+helm search repo grafana/alloy --versions | head -3
+```
+- `loki-0` phải `2/2 Running` (3b). Repo `grafana` đã thêm ở 3b, chart `alloy` 1.17.0 nằm cùng repo.
+
+### 1. Xem trước
+
+```bash
+helm template alloy grafana/alloy --version 1.17.0 -n logging \
+  -f logging/alloy/logs-values.yaml --set-file alloy.configMap.content=logging/alloy/logs.alloy \
+  --api-versions monitoring.coreos.com/v1/ServiceMonitor | grep '^kind:' | sort | uniq -c
+helm template alloy grafana/alloy --version 1.17.0 -n logging \
+  -f logging/alloy/logs-values.yaml --set-file alloy.configMap.content=logging/alloy/logs.alloy \
+  | grep -A12 'volumeMounts:' | head -14
+```
+- `--set-file alloy.configMap.content=<file>`: đọc **nội dung file** làm giá trị của key `alloy.configMap.content`.
+  Chart đặt nội dung đó vào ConfigMap `alloy`, mount vào `/etc/alloy/config.alloy`.
+- Kỳ vọng: ClusterRole, ClusterRoleBinding, ConfigMap, **DaemonSet**, Service, ServiceAccount, ServiceMonitor.
+- Mount: `config` (`/etc/alloy`), `varlog` (`/var/log`, `readOnly: true`), `machine-id`, `alloy-data` (`/var/lib/alloy`).
+
+### 2. Cài DaemonSet `alloy`
+
+```bash
+helm install alloy grafana/alloy --version 1.17.0 -n logging \
+  -f logging/alloy/logs-values.yaml --set-file alloy.configMap.content=logging/alloy/logs.alloy
+kubectl -n logging get pod -l app.kubernetes.io/instance=alloy -o wide -w
+```
+- Kỳ vọng: 3 pod `alloy-xxxxx`, **mỗi node 1 pod**, `2/2 Running` (container `alloy` + `config-reloader`). Ctrl+C.
+
+```bash
+kubectl -n logging logs ds/alloy -c alloy --tail=30 | grep -i -E 'level=(warn|error)'
+```
+- `logs ds/alloy`: kubectl chọn 1 pod bất kỳ của DaemonSet. Kỳ vọng không có dòng nào (hoặc chỉ vài `warn` lúc mới
+  khởi động khi Loki chưa nhận kịp).
+- **Lỗi `400 ... entry too far behind` / `greater_than_max_sample_age` trong ~1 phút đầu là bình thường, chỉ xảy ra
+  lần đầu:**
+  - Lần chạy đầu Alloy đọc mọi file log **từ đầu** (`tail_from_end = false`).
+  - Loki chỉ nhận dòng **cũ hơn dòng mới nhất của cùng stream tối đa 1 giờ** (out-of-order window = `max_chunk_age`
+    2h / 2), và từ chối dòng cũ hơn 7 ngày (`reject_old_samples_max_age` 168h).
+  - Container từng restart có `0.log` (cũ) và `1.log` (mới). Ta đã bỏ nhãn `filename` nên 2 file **chung 1 stream**;
+    Alloy đọc song song, file mới đẩy trước → dòng của file cũ bị từ chối.
+  - Hậu quả: mất một phần log **lịch sử trước khi cài**. Log mới không ảnh hưởng. Vị trí đọc đã lưu ở `/var/lib/alloy`
+    nên restart Alloy không đọc lại từ đầu, lỗi không lặp lại.
+  - Kiểm tra lỗi đã hết và đếm số dòng bị từ chối:
+    ```bash
+    for p in $(kubectl -n logging get pod -l app.kubernetes.io/instance=alloy -o name); do
+      kubectl -n logging logs $p -c alloy --since=5m | grep -c 'too far behind'
+    done
+    ```
+    Kỳ vọng in `0` cho cả 3 pod (sau vài phút). Số dòng bị từ chối xem ở Prometheus:
+    `sum by (reason) (loki_discarded_samples_total)`.
+
+### 3. Xem đồ thị component trên Alloy UI
+
+```bash
+kubectl -n logging get pod -l app.kubernetes.io/instance=alloy -o wide
+kubectl -n logging port-forward pod/<tên pod alloy trên rke2-master> 12345:12345
+```
+Mở http://localhost:12345:
+1. **Graph**: đồ thị đúng như sơ đồ kiến trúc, mũi tên là `forward_to` và các tham chiếu.
+2. Bấm `discovery.relabel.pods` → **Exports** → `output`: danh sách target sau relabel. Tìm `etcd` hay
+   `kube-apiserver`: `__path__` chứa **hash**, không phải uid.
+3. Bấm `loki.source.file.pods`: danh sách file đang tail trên master.
+4. Bấm `loki.process.pods` → **Live debugging**: xem từng dòng log chạy qua theo thời gian thực. Nếu nút bị tắt thì
+   bỏ qua; tính năng này mặc định tắt.
+
+Ctrl+C khi xong.
+
+### 4. Log đã vào Loki chưa
+
+Dùng port-forward Loki ở 3b (`kubectl -n logging port-forward svc/loki 13100:3100` ở terminal khác):
+```bash
+curl -s localhost:13100/loki/api/v1/label/namespace/values | jq -c .data
+curl -s localhost:13100/loki/api/v1/label/node/values | jq -c .data
+curl -s localhost:13100/loki/api/v1/label/job/values | jq -c .data
+```
+- `namespace`: có `kube-system`, `longhorn-system`, `openemr`, `mariadb`, `databases`, `monitoring`, `logging`...
+  **Không có `mongodb`**.
+- `node`: 3 node. `job`: có `journal` (và `manual` từ 3b).
+
+Trên Grafana (pf 13000) → **Explore** → Loki → **Code**, thử từng câu:
+
+| LogQL | Thấy gì |
+|---|---|
+| `{namespace="openemr"}` | log OpenEMR, **không còn** dòng `/meta/health/` (có thể trống nếu không ai dùng OpenEMR: đúng, vì 100% log là health check) |
+| `{namespace="kube-system", container="etcd"}` | log etcd (static pod): kiểm tra rule hash |
+| `{namespace="mariadb", container="mariadb"} \|= "[Warning]"` | cảnh báo MariaDB |
+| `{namespace="databases"} \| json \| level="error"` | log CNPG dạng JSON, tách trường `level` |
+| `{job="journal"}` | log `rke2-server` / `rke2-agent` |
+| `sum by (namespace) (count_over_time({node=~".+"}[5m]))` | số dòng/5 phút theo namespace (bấm sang dạng **Time series**) |
+
+- `| json`: tách mọi trường của dòng JSON thành nhãn tạm, rồi `| level="error"` lọc theo trường đó.
+- `count_over_time(...[5m])`: đếm số dòng trong mỗi cửa sổ 5 phút. Giống `rate` của PromQL nhưng cho log.
+
+### 5. Cài Deployment `alloy-events`
+
+```bash
+helm install alloy-events grafana/alloy --version 1.17.0 -n logging \
+  -f logging/alloy/events-values.yaml --set-file alloy.configMap.content=logging/alloy/events.alloy
+kubectl -n logging get pod -l app.kubernetes.io/instance=alloy-events -o wide
+```
+- Kỳ vọng: 1 pod `alloy-events-...` `2/2 Running` trên 1 worker.
+
+Trên Explore:
+```
+{job="integrations/kubernetes/eventhandler"}
+{job="integrations/kubernetes/eventhandler", type="Warning"}
+```
+- Mỗi Event là 1 dòng logfmt: `name=... kind=Pod action=... reason=Scheduled type=Normal ... msg="..."`.
+- Lúc mới cài, Alloy đọc lại các Event còn trong API (trong 1 giờ gần nhất).
+
+### 6. Thử lại bài 3a: xoá pod mà log vẫn còn
+
+Tạo lại `log-demo`, thêm 1 dòng chứa mật khẩu giả để thử che:
+```bash
+kubectl run log-demo --image=busybox:1.37 --restart=Never -- \
+  sh -c 'echo "login user=demo password=abc123"; i=0; while true; do i=$((i+1)); echo "info: dong $i"; echo "error: loi gia $i" >&2; sleep 5; done'
+sleep 40
+kubectl delete pod log-demo
+kubectl logs log-demo
+```
+- `kubectl logs` báo `NotFound` như 3a.
+
+Hỏi Loki:
+```bash
+curl -s -G localhost:13100/loki/api/v1/query_range --data-urlencode 'query={namespace="default", pod="log-demo"}' \
+  --data-urlencode 'since=10m' --data-urlencode 'limit=5' | jq -r '.data.result[] | .stream.stream as $s | .values[] | $s + "  " + .[1]'
+curl -s -G localhost:13100/loki/api/v1/query_range --data-urlencode 'query={namespace="default"} |= "password"' \
+  --data-urlencode 'since=10m' | jq -r '.data.result[].values[][1]'
+curl -s -G localhost:13100/loki/api/v1/query_range \
+  --data-urlencode 'query={job="integrations/kubernetes/eventhandler"} |= "log-demo"' \
+  --data-urlencode 'since=10m' | jq -r '.data.result[].values[][1]' | grep -o 'reason=[A-Za-z]*' | sort | uniq -c
+```
+- Câu 1: log của pod đã xoá **vẫn còn**, có cả `stdout` và `stderr`.
+- Câu 2: `login user=demo password=****`.
+- Câu 3: Events của pod: `Scheduled`, `Pulled`, `Created`, `Started`, `Killing`. Sau 1 giờ `kubectl get events`
+  không còn, nhưng Loki giữ 7 ngày.
+
+### 7. Metrics của Alloy và Loki
+
+```bash
+kubectl get --raw '/api/v1/namespaces/monitoring/services/kps-prometheus:9090/proxy/api/v1/query?query=up%7Bnamespace%3D%22logging%22%7D' \
+  | jq -c '.data.result[] | [.metric.job, .metric.pod, .value[1]]'
+kubectl get --raw '/api/v1/namespaces/monitoring/services/kps-prometheus:9090/proxy/api/v1/query?query=sum%20by%20(reason)(loki_process_dropped_lines_total)' \
+  | jq -c '.data.result[] | [.metric.reason, .value[1]]'
+kubectl get --raw '/api/v1/namespaces/monitoring/services/kps-prometheus:9090/proxy/api/v1/query?query=sum(rate(loki_distributor_bytes_received_total%5B30m%5D))*86400/1048576' \
+  | jq -r '.data.result[0].value[1]'
+kubectl get --raw '/api/v1/namespaces/monitoring/services/kps-prometheus:9090/proxy/api/v1/query?query=loki_ingester_memory_streams' \
+  | jq -r '.data.result[0].value[1]'
+```
+- Câu 1 (`up{namespace="logging"}`): 5 target = 1. `logging/loki` + 3 pod `alloy` + 1 pod `alloy-events`.
+- Câu 2 (`sum by (reason)(loki_process_dropped_lines_total)`): `healthcheck` tăng ~1000/giờ.
+- Câu 3: tốc độ Loki nhận (byte/giây trung bình 30 phút) × 86400 giây / 1 MiB = **MiB/ngày**. So với dự đoán ~7 MiB
+  ở 3a. Chạy sau khi Alloy đã chạy ≥ 30 phút. Lúc mới cài con số cao hơn vì Alloy gửi lại log cũ trong các file.
+- Câu 4: số stream. Mỗi container đang chạy là ~1–2 stream (stdout/stderr), cộng journald và Events.
+
+### 8. Tài nguyên
+
+```bash
+kubectl -n logging top pod --containers
+kubectl describe node rke2-master | grep -A6 'Allocated resources'
+```
+- Kỳ vọng `alloy` ~60–120Mi mỗi pod, `loki` tăng lên ~100–200Mi.
+- Master: CPU request ~1525m, RAM ~5738Mi (~73%).
+
+### Kết quả
+
+| Kiểm tra | Kỳ vọng | Thực tế |
+|---|---|---|
+| Pod `alloy` | 3 pod `2/2`, mỗi node 1 | |
+| Pod `alloy-events` | 1 pod `2/2` trên worker | |
+| `namespace` trong Loki | không có `mongodb` | |
+| `{namespace="kube-system", container="etcd"}` | có log (rule hash static pod) | |
+| `{namespace="openemr"}` | không có `/meta/health/` | |
+| `{job="journal"}` | có log `rke2-server`/`rke2-agent` | |
+| Events | có, nhãn `type`, `kind` | |
+| `log-demo` sau khi xoá | log còn trong Loki, `password=****`, 5 reason Events | |
+| `up{namespace="logging"}` | 5 target = 1 | |
+| `dropped{reason="healthcheck"}` | tăng ~1000/giờ | |
+| Lượng log vào Loki | ~7 MiB/ngày | |
+| Số stream | | |
+| RAM `alloy` (3 pod) / `alloy-events` / `loki` | | |
+| Master request CPU / RAM | ~1525m / ~5738Mi | |
+
+Tắt các port-forward khi xong.
+
+### Sửa config sau này
+
+Sửa `logging/alloy/logs.alloy` rồi:
+```bash
+helm upgrade alloy grafana/alloy --version 1.17.0 -n logging \
+  -f logging/alloy/logs-values.yaml --set-file alloy.configMap.content=logging/alloy/logs.alloy
+```
+ConfigMap đổi → sidecar `config-reloader` gọi `/-/reload` của Alloy → config mới chạy **không restart pod**. Config
+sai thì Alloy giữ config cũ và ghi lỗi vào log. Kiểm tra bằng
+`kubectl -n logging logs ds/alloy -c alloy --tail=20`.
+
+### Gỡ (nếu cần)
+
+```bash
+helm uninstall alloy-events -n logging
+helm uninstall alloy -n logging
+```
+Log đã gửi vẫn ở trong Loki. Thư mục `/var/lib/alloy` (positions) còn lại trên 3 node, cài lại sẽ đọc tiếp từ đó.
+
+### Commit
+
+```bash
+cd ~/hospital-platform
+git add logging/alloy/ docs/03-logging.md README.md
+git commit -m "Collect logs with Grafana Alloy"
 git push
 ```

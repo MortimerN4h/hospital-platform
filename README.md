@@ -37,7 +37,8 @@ hospital-platform/
 │   ├── alerting/          # PrometheusRule (17 alert) + AlertmanagerConfig gửi Slack (bước 2e)
 │   └── dashboards/        # Dashboard Grafana dạng JSON + kustomization tạo ConfigMap (bước 2f)
 └── logging/               # phase 3: Loki và ELK
-    └── loki-values.yaml   # values chart grafana/loki (bước 3b)
+    ├── loki-values.yaml   # values chart grafana/loki (bước 3b)
+    └── alloy/             # Grafana Alloy: DaemonSet thu log pod + journald, Deployment thu Events (bước 3c)
 ```
 Các phase sau sẽ thêm `.github/workflows/`, `security/`.
 

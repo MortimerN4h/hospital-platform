@@ -1,0 +1,51 @@
+# Values for chart grafana/alloy 1.17.0 (Alloy v1.23.0), release "alloy", namespace "logging" (step 3c).
+# DaemonSet: 1 pod per node reading the log files of that node.
+# Install:
+#   helm install alloy grafana/alloy --version 1.17.0 -n logging \
+#     -f logging/alloy/logs-values.yaml --set-file alloy.configMap.content=logging/alloy/logs.alloy
+
+crds:
+  create: false                          # default true: CRD PodLogs (Grafana Agent operator style), not used
+
+alloy:
+  configMap:
+    create: true                         # default
+    # content: passed with --set-file from logging/alloy/logs.alloy (easier to read/validate than inline YAML)
+  storagePath: /var/lib/alloy            # default /tmp/alloy (lost on restart): file read positions live here
+  enableReporting: false                 # default true: anonymous usage stats to grafana.com
+  listenPort: 12345                      # default: UI + /metrics
+  mounts:
+    varlog: true                         # default false: hostPath /var/log (pods + journal), read-only
+    extra:                               # default []
+      - name: machine-id                 # journald files live in /var/log/journal/<machine-id>
+        mountPath: /etc/machine-id
+        readOnly: true
+      - name: alloy-data                 # read positions survive a pod restart (no duplicates)
+        mountPath: /var/lib/alloy
+  securityContext: {}                    # default {}: image runs as root, needed to read /var/log/pods (root 0750)
+  resources:                             # default {}
+    requests: {cpu: 20m, memory: 128Mi}
+    limits: {cpu: 500m, memory: 384Mi}
+
+controller:
+  type: daemonset                        # default
+  tolerations: []                        # default []: no node is tainted here (master runs pods too)
+  volumes:
+    extra:                               # default []
+      - name: machine-id
+        hostPath:
+          path: /etc/machine-id
+          type: File
+      - name: alloy-data
+        hostPath:
+          path: /var/lib/alloy
+          type: DirectoryOrCreate
+
+configReloader:
+  enabled: true                          # default: sidecar calls /-/reload when the ConfigMap changes (no pod restart)
+
+service:
+  enabled: true                          # default: ClusterIP for port 12345 (UI, metrics)
+
+serviceMonitor:
+  enabled: true                          # default false: Prometheus scrapes Alloy (lines read/sent, errors)

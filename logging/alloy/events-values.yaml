@@ -1,0 +1,30 @@
+# Values for chart grafana/alloy 1.17.0, release "alloy-events", namespace "logging" (step 3c).
+# Deployment with 1 pod: Kubernetes Events come from the API server, one reader is enough.
+# Install:
+#   helm install alloy-events grafana/alloy --version 1.17.0 -n logging \
+#     -f logging/alloy/events-values.yaml --set-file alloy.configMap.content=logging/alloy/events.alloy
+
+crds:
+  create: false                          # default true
+
+alloy:
+  configMap:
+    create: true                         # default
+  enableReporting: false                 # default true
+  mounts:
+    varlog: false                        # default: reads only the API, no node files
+  resources:                             # default {}
+    requests: {cpu: 10m, memory: 96Mi}
+    limits: {cpu: 200m, memory: 256Mi}
+
+controller:
+  type: deployment                       # default daemonset
+  replicas: 1                            # default; 2 replicas would send every event twice
+  nodeSelector:                          # default {}: keep master RAM free; if a worker dies the pod moves
+    node-role.kubernetes.io/worker: "true"   # and re-lists the events of the last hour (nothing lost)
+
+configReloader:
+  enabled: true                          # default
+
+serviceMonitor:
+  enabled: true                          # default false
