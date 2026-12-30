@@ -29,15 +29,17 @@ hospital-platform/
 ├── database/              # mariadb-operator + cluster MariaDB (bước 1b, 1c)
 ├── helm/openemr/          # Helm chart tự viết cho OpenEMR (bước 1d)
 ├── tests/watcher.yaml     # pod theo dõi khi test HA (bước 1e)
-└── monitoring/            # phase 2: Prometheus + Grafana
-    ├── rke2/              # file drop-in RKE2: mở metrics (2a), giảm CPU request control plane (2b)
-    ├── kps-values.yaml    # values chart kube-prometheus-stack (bước 2b)
-    ├── blackbox-values.yaml  # values chart blackbox exporter, kiểm tra OpenEMR từ bên ngoài (bước 2d)
-    ├── targets/           # ServiceMonitor/PodMonitor/Probe: Longhorn, PostgreSQL, OpenEMR (bước 2d)
-    ├── alerting/          # PrometheusRule (17 alert) + AlertmanagerConfig gửi Slack (bước 2e)
-    └── dashboards/        # Dashboard Grafana dạng JSON + kustomization tạo ConfigMap (bước 2f)
+├── monitoring/            # phase 2: Prometheus + Grafana
+│   ├── rke2/              # file drop-in RKE2: mở metrics (2a), giảm CPU request control plane (2b)
+│   ├── kps-values.yaml    # values chart kube-prometheus-stack (bước 2b)
+│   ├── blackbox-values.yaml  # values chart blackbox exporter, kiểm tra OpenEMR từ bên ngoài (bước 2d)
+│   ├── targets/           # ServiceMonitor/PodMonitor/Probe: Longhorn, PostgreSQL, OpenEMR (bước 2d)
+│   ├── alerting/          # PrometheusRule (17 alert) + AlertmanagerConfig gửi Slack (bước 2e)
+│   └── dashboards/        # Dashboard Grafana dạng JSON + kustomization tạo ConfigMap (bước 2f)
+└── logging/               # phase 3: Loki và ELK
+    └── loki-values.yaml   # values chart grafana/loki (bước 3b)
 ```
-Các phase sau sẽ thêm `.github/workflows/`, `security/`, `logging/`.
+Các phase sau sẽ thêm `.github/workflows/`, `security/`.
 
 ## Môi trường
 

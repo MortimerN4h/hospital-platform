@@ -1,0 +1,89 @@
+# Values for chart grafana/loki 7.8.0 (Loki 3.6.21), release "loki", namespace "logging" (step 3b).
+# Install:  helm install loki grafana/loki --version 7.8.0 -n logging -f logging/loki-values.yaml
+# Only what we change is listed; "# default" = value the chart already uses, written out for clarity.
+
+# One pod runs every Loki component (distributor, ingester, querier, compactor, ruler...).
+# Enough for ~10 MiB of logs/day; SimpleScalable/Distributed are for GB-TB per day.
+deploymentMode: SingleBinary             # default SimpleScalable (read/write/backend pods + object storage)
+
+loki:
+  image:
+    tag: 3.6.21                          # chart default 3.6.11 although appVersion is 3.6.21
+  # No multi-tenancy: clients do not need the X-Scope-OrgID header, every log goes to tenant "fake".
+  auth_enabled: false                    # default true
+  commonConfig:
+    replication_factor: 1                # default 3: only 1 ingester; Longhorn keeps the disk safe instead
+  storage:
+    type: filesystem                     # default s3: chunks + index live on the PVC at /var/loki
+  schemaConfig:                          # default {} (required): how the index is laid out from a given date
+    configs:
+      - from: "2026-12-01"               # any date before the first log line
+        store: tsdb                      # recommended index type since Loki 2.8
+        object_store: filesystem
+        schema: v13                      # latest schema
+        index:
+          prefix: index_
+          period: 24h                    # one index table per day (required by retention)
+  limits_config:
+    retention_period: 168h               # default 0s (keep forever): delete logs older than 7 days
+    reject_old_samples: true             # default
+    reject_old_samples_max_age: 168h     # default: refuse lines older than 7 days (e.g. old files on first start)
+  compactor:
+    retention_enabled: true              # default false: the compactor is what actually deletes old chunks
+    delete_request_store: filesystem     # required when retention_enabled is true
+  # Ruler (used in 3g): rule files are written into /rules by the loki-sc-rules sidecar.
+  rulerConfig:
+    storage:
+      type: local
+      local:
+        directory: /rules                # chart sets type local but no directory
+  analytics:
+    reporting_enabled: false             # default true: sends anonymous usage stats to grafana.com
+
+singleBinary:
+  replicas: 1                            # default 0
+  extraEnv:
+    - name: GOMEMLIMIT                   # Go garbage collector works harder near this value instead of hitting the limit (OOMKilled)
+      value: 900MiB
+  nodeSelector:                          # default {}: master, so logs survive the worker shutdown tests (same as Prometheus)
+    node-role.kubernetes.io/control-plane: "true"
+  resources:                             # default {}
+    requests: {cpu: 100m, memory: 384Mi}
+    limits: {cpu: "1", memory: 1Gi}
+  persistence:
+    enabled: true                        # default
+    size: 5Gi                            # default 10Gi; measured ~7 MiB/day after filtering (3a)
+    storageClass: longhorn-db            # default null (cluster default "longhorn", 3 replicas); 1 replica is enough for logs
+    whenDeleted: Retain                  # default Delete: helm uninstall would delete the PVC and every log
+    whenScaled: Retain                   # default Delete
+
+# Components of the other deployment modes: none.
+read: {replicas: 0}                      # default 3
+write: {replicas: 0}                     # default 3
+backend: {replicas: 0}                   # default 3
+
+gateway:
+  enabled: false                         # default true: nginx in front of Loki; not needed with 1 pod, clients use svc loki:3100
+chunksCache:
+  enabled: false                         # default true: memcached asking for 8 GiB RAM
+resultsCache:
+  enabled: false                         # default true: memcached asking for 1 GiB RAM
+lokiCanary:
+  enabled: false                         # default true: DaemonSet writing test logs to measure Loki latency
+test:
+  enabled: false                         # default true: helm test pod, needs the canary
+
+sidecar:
+  rules:
+    enabled: true                        # default: watches ConfigMaps/Secrets labelled loki_rule (3g)
+    label: loki_rule                     # default
+
+monitoring:
+  serviceMonitor:
+    enabled: true                        # default false: Prometheus (kps) scrapes Loki /metrics, job logging/loki
+    metricsInstance:
+      enabled: false                     # default true: Grafana Agent CRD, not installed here
+  dashboards:
+    enabled: false                       # default false: chart dashboards target the distributed mode
+  rules:
+    enabled: false                       # default false

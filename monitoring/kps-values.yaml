@@ -133,6 +133,18 @@ grafana:
       # 2c: cpu limit 100m -> 300m. grafana-sc-dashboard was throttled ~50% of CFS periods
       # (alert CPUThrottlingHigh) although it averages ~1m: short bursts when it lists ConfigMaps.
       limits: {cpu: 300m, memory: 128Mi}
+  # 3b: Loki datasource, added to the same provisioning ConfigMap as Prometheus; the datasource sidecar
+  # reloads Grafana without restarting the pod.
+  additionalDataSources:                 # default []
+    - name: Loki
+      type: loki
+      uid: loki                          # fixed uid: dashboards (3d) refer to it
+      access: proxy                      # Grafana server calls Loki (not the browser)
+      url: http://loki.logging.svc.cluster.local:3100
+      editable: false                    # provisioned: change it here, not in the UI
+      jsonData:
+        maxLines: 1000                   # default 1000: lines returned per query in Explore
+        timeout: 60                      # seconds
   nodeSelector:                          # default {}
     kubernetes.io/os: linux
     node-role.kubernetes.io/control-plane: "true"   # RKE2 label of rke2-master

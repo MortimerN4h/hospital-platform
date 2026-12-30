@@ -55,8 +55,8 @@ flowchart LR
 
 | Bước | Nội dung |
 |---|---|
-| **3a** | Lý thuyết + xem log thật trên node, đo lượng log để tính dung lượng |
-| 3b | Cài Loki (SingleBinary) + thêm datasource Loki vào Grafana |
+| 3a | Lý thuyết + xem log thật trên node, đo lượng log để tính dung lượng |
+| **3b** | Cài Loki (SingleBinary) + thêm datasource Loki vào Grafana |
 | 3c | Cài Alloy: thu log pod, journald, Events; gắn nhãn, lọc nhiễu, che mật khẩu |
 | 3d | LogQL trên Grafana; thêm ô log vào dashboard 2f |
 | 3e | Cài ECK operator, Elasticsearch 1 node + Kibana |
@@ -379,5 +379,286 @@ Events của nó tự mất sau 1 giờ.
 cd ~/hospital-platform
 git add docs/03-logging.md README.md
 git commit -m "Add logging plan and log basics"
+git push
+```
+
+---
+
+## 3b. Cài Loki và nối vào Grafana
+
+Mục tiêu: có 1 pod Loki chạy trên master, lưu log vào PVC Longhorn, giữ 7 ngày. Grafana (phase 2) đọc được Loki.
+Chưa có collector (3c), nên ta tự **đẩy tay** vài dòng log bằng `curl` để hiểu Loki nhận và trả log thế nào.
+
+### Loki lưu log thế nào
+
+- **Stream** (luồng log) = một **bộ nhãn** duy nhất, ví dụ `{namespace="openemr", pod="openemr-...", container="openemr"}`.
+  Mọi dòng log cùng bộ nhãn nằm trong 1 stream, xếp theo thời gian.
+- **Index** chỉ chứa nhãn → stream nào có trong khoảng thời gian nào. **Nội dung dòng log không được index**.
+- **Chunk**: các dòng của 1 stream được gom và nén thành khối (~1,5 MB), ghi xuống đĩa (ở đây: PVC, thư mục
+  `/var/loki/chunks`). Trước khi ghi, chúng nằm trong RAM của **ingester**, kèm **WAL** (write-ahead log) trên đĩa
+  để không mất khi pod restart.
+- Truy vấn LogQL `{namespace="openemr"} |= "error"`: bước 1 dùng index tìm stream khớp **nhãn**, bước 2 giải nén
+  chunk của các stream đó và **quét** từng dòng tìm chữ `error`.
+- **Compactor** gộp index theo ngày và **xoá chunk quá hạn** (retention 7 ngày).
+
+```mermaid
+flowchart LR
+  C[Collector / curl] -- "POST /loki/api/v1/push<br/>nhãn + dòng log" --> D[distributor<br/>kiểm tra, giới hạn]
+  D --> I[ingester<br/>RAM + WAL]
+  I -- flush chunk --> FS[(PVC /var/loki<br/>chunks + index TSDB)]
+  CP[compactor<br/>xoá log > 7 ngày] --> FS
+  G[Grafana] -- "GET /loki/api/v1/query_range<br/>LogQL" --> Q[querier]
+  Q --> I & FS
+```
+Ở chế độ **SingleBinary**, tất cả các khối trên chạy trong **1 tiến trình, 1 pod**.
+
+**Quy tắc vàng của Loki: ít nhãn, giá trị nhãn ít thay đổi.** Mỗi tổ hợp giá trị nhãn là 1 stream riêng, có index và
+chunk riêng. Nhãn có hàng nghìn giá trị (IP client, user id, request id) tạo hàng nghìn stream nhỏ, index phình to
+và Loki chậm hẳn. Lỗi này gọi là **high cardinality**, giống bài toán series của Prometheus ở 2c. Thông tin chi tiết
+để trong **nội dung** dòng log, lúc truy vấn mới tách ra (`| json`, `| logfmt`, `| regexp`).
+
+### Đọc chart trước khi cài
+
+```bash
+helm repo add grafana https://grafana.github.io/helm-charts
+helm repo update grafana
+helm search repo grafana/loki --versions | head -3
+helm show values grafana/loki --version 7.8.0 > /tmp/loki-values-default.yaml
+wc -l /tmp/loki-values-default.yaml
+```
+- `helm repo add`: chart Grafana nằm trên repo HTTP (không phải OCI như kube-prometheus-stack).
+- File values mặc định dài **~4 400 dòng**, vì 1 chart phục vụ cả 3 chế độ:
+
+| `deploymentMode` | Pod | Lưu trữ | Dùng khi |
+|---|---|---|---|
+| `SingleBinary` | 1 pod chạy mọi thứ | filesystem (PVC) hoặc S3 | vài GB/ngày trở xuống: **ta chọn** |
+| `SimpleScalable` (mặc định) | 3 nhóm read / write / backend, mỗi nhóm 3 pod | **bắt buộc** object storage (S3, MinIO) | tới ~1 TB/ngày |
+| `Distributed` | mỗi thành phần 1 Deployment/StatefulSet riêng | object storage | lớn hơn nữa |
+
+Chart **mặc định bật** nhiều thứ quá nặng cho cluster 8 GB/node. Xem bằng:
+```bash
+grep -n -A4 '^chunksCache:\|^resultsCache:\|^gateway:\|^lokiCanary:' /tmp/loki-values-default.yaml | grep -E '^[0-9]+:[a-z]|  enabled:'
+grep -n 'allocatedMemory:' /tmp/loki-values-default.yaml
+```
+
+| Mặc định | Là gì | Ta làm |
+|---|---|---|
+| `chunksCache.enabled: true`, `allocatedMemory: 8192` | memcached cache chunk, xin **8 GiB RAM** | tắt |
+| `resultsCache.enabled: true` (1 GiB) | memcached cache kết quả truy vấn | tắt |
+| `gateway.enabled: true` | nginx đứng trước Loki, định tuyến tới read/write | tắt: 1 pod thì gọi thẳng `loki:3100` |
+| `lokiCanary.enabled: true` | DaemonSet ghi log mẫu để đo độ trễ Loki | tắt |
+| `test.enabled: true` | pod `helm test`, cần canary | tắt |
+| `loki.auth_enabled: true` | đa tenant: mọi request phải có header `X-Scope-OrgID` | tắt: 1 tenant (tên nội bộ `fake`) |
+| `commonConfig.replication_factor: 3` | ghi mỗi dòng vào 3 ingester | 1 |
+| `storage.type: s3` | lưu chunk lên S3 | `filesystem` (PVC). Phase Backup sẽ cân nhắc S3 |
+| `loki.image.tag: 3.6.11` | tag image ghi cứng, **cũ hơn** appVersion 3.6.21 | ghi rõ `3.6.21` |
+| `persistence.whenDeleted: Delete` | `helm uninstall` xoá luôn PVC | `Retain` |
+| `analytics.reporting_enabled: true` (mặc định của Loki) | gửi thống kê sử dụng ẩn danh về grafana.com | tắt |
+
+### Các quyết định
+
+File [`logging/loki-values.yaml`](../logging/loki-values.yaml), mỗi dòng có comment `# default ...`:
+
+| # | Quyết định | Lý do |
+|---|---|---|
+| 1 | `SingleBinary`, 1 pod, **master** | Lượng log ~7 MiB/ngày (3a). Master sống qua các bài tắt worker, giống Prometheus |
+| 2 | PVC **5Gi** `longhorn-db` (1 bản sao) | 7 ngày × 7 MiB rất nhỏ; log mất khi đĩa master hỏng thì chấp nhận được (giống Prometheus) |
+| 3 | Retention **7 ngày**: `limits_config.retention_period: 168h` + `compactor.retention_enabled: true` | Chỉ đặt `retention_period` thì **không xoá gì**: compactor mới là thành phần xoá |
+| 4 | Schema `tsdb` + `v13`, `period: 24h`, `from: "2026-12-01"` | Cấu hình khuyến nghị của Loki 3. `from` phải trước dòng log đầu tiên. Đổi schema sau này = thêm 1 mục mới có `from` mới, không sửa mục cũ |
+| 5 | 100m / 384Mi, limit 1 CPU / 1Gi, `GOMEMLIMIT=900MiB` | Master còn ~600m CPU và ~2,4Gi RAM request. `GOMEMLIMIT` bảo Go dọn rác mạnh hơn khi gần 900MiB, đỡ bị OOMKilled |
+| 6 | Ruler: `storage.local.directory: /rules` | Ruler dùng ở 3g. Chart chỉ ghi `type: local` mà thiếu thư mục. `/rules` là nơi sidecar `loki-sc-rules` ghi file rule |
+| 7 | `serviceMonitor.enabled: true` | Prometheus (kps) thu metrics của Loki: dòng nhận/giây, lỗi, RAM. Dùng ở 3h để so sánh |
+| 8 | Datasource Loki khai báo trong `monitoring/kps-values.yaml` (`grafana.additionalDataSources`, `uid: loki`) | Giống Prometheus: cấu hình nằm trong git, không bấm tay trên UI |
+
+### 0. Chuẩn bị
+
+```bash
+cd ~/hospital-platform
+kubectl get nodes
+kubectl describe node rke2-master | grep -A6 'Allocated resources'
+kubectl create namespace logging
+```
+- Kỳ vọng 3 node `Ready`. Master: CPU request ~1395m (69%), RAM ~5176Mi (66%) → sau khi cài còn đủ chỗ.
+
+### 1. Xem trước chart sẽ tạo gì
+
+```bash
+helm template loki grafana/loki --version 7.8.0 -n logging -f logging/loki-values.yaml \
+  --api-versions monitoring.coreos.com/v1/ServiceMonitor | grep '^kind:' | sort | uniq -c
+```
+- `--api-versions ...`: `helm template` chạy offline, không biết cluster có CRD `ServiceMonitor`, nên chart bỏ
+  qua object đó. Cờ này "giả vờ" cluster có CRD.
+
+Kỳ vọng:
+```
+      1 kind: ClusterRole
+      1 kind: ClusterRoleBinding
+      2 kind: ConfigMap
+      3 kind: Service
+      1 kind: ServiceAccount
+      1 kind: ServiceMonitor
+      1 kind: StatefulSet
+```
+- `StatefulSet loki`: 1 pod `loki-0`, 2 container: `loki` và sidecar `loki-sc-rules`.
+- 2 ConfigMap: `loki` (file cấu hình `config.yaml`), `loki-runtime` (giới hạn có thể đổi khi đang chạy).
+- 3 Service: `loki` (3100 HTTP, 9095 gRPC), `loki-headless`, `loki-memberlist` (7946; các thành phần tìm nhau
+  qua giao thức memberlist, ở đây chỉ 1 pod).
+- ClusterRole: cho sidecar đọc ConfigMap/Secret có nhãn `loki_rule`.
+
+Xem file cấu hình Loki mà chart sinh ra, đối chiếu với bảng quyết định:
+```bash
+helm template loki grafana/loki --version 7.8.0 -n logging -f logging/loki-values.yaml \
+  | awk '/^kind: ConfigMap/{f=1} f && /config.yaml: \|/{p=1; next} p && /^---/{exit} p' \
+  | grep -E -A4 '^    (auth_enabled|common|compactor|limits_config|ruler|schema_config):'
+```
+(awk in phần sau dòng `config.yaml: |` của ConfigMap đầu tiên, tới dấu `---`.)
+
+### 2. Cài
+
+```bash
+helm install loki grafana/loki --version 7.8.0 -n logging -f logging/loki-values.yaml
+kubectl -n logging get pod -o wide -w
+```
+- Kỳ vọng: `loki-0` lên `2/2 Running` trên `rke2-master` sau ~1 phút (kéo image + chờ readiness `/ready`).
+  Ctrl+C để thoát `-w`.
+
+```bash
+kubectl -n logging get pvc,svc,servicemonitor
+kubectl -n logging logs loki-0 -c loki --tail=20
+```
+- PVC `storage-loki-0` 5Gi `Bound`, StorageClass `longhorn-db`.
+- Log Loki dạng **logfmt** (`level=info ts=... caller=... msg=...`). Tìm dòng `Loki started` và không có `level=error`.
+
+### 3. Nói chuyện trực tiếp với Loki bằng API
+
+Mở port-forward ở **terminal thứ 2** (để nguyên cho tới hết 3b):
+```bash
+kubectl -n logging port-forward svc/loki 13100:3100
+```
+
+Trạng thái và phiên bản:
+```bash
+curl -s localhost:13100/ready; echo
+curl -s localhost:13100/loki/api/v1/status/buildinfo | jq -r .version
+curl -s localhost:13100/config | grep -A3 '^compactor:'
+```
+- `/ready` trả `ready`. Mới khởi động có thể trả `Ingester not ready: waiting for 15s after being ready`, chờ thêm.
+- `/config`: **toàn bộ** cấu hình đang chạy, cả giá trị mặc định ta không khai báo. Đây là chỗ để kiểm tra "Loki
+  có thật sự dùng giá trị mình đặt không".
+
+**Đẩy log tay.** Loki nhận JSON gồm danh sách stream, mỗi stream có bộ nhãn và danh sách cặp
+`[timestamp nano giây, dòng log]`:
+```bash
+curl -s -o /dev/null -w '%{http_code}\n' -H 'Content-Type: application/json' \
+  -X POST localhost:13100/loki/api/v1/push --data-raw \
+  "{\"streams\":[{\"stream\":{\"job\":\"manual\",\"level\":\"info\"},\"values\":[[\"$(date +%s%N)\",\"xin chao loki\"]]}]}"
+curl -s -o /dev/null -w '%{http_code}\n' -H 'Content-Type: application/json' \
+  -X POST localhost:13100/loki/api/v1/push --data-raw \
+  "{\"streams\":[{\"stream\":{\"job\":\"manual\",\"level\":\"error\"},\"values\":[[\"$(date +%s%N)\",\"loi gia: ket noi DB that bai\"]]}]}"
+```
+- `-w '%{http_code}\n'`: chỉ in mã HTTP. Kỳ vọng **204** (thành công, không có nội dung trả về).
+- `$(date +%s%N)`: thời điểm hiện tại tính bằng nano giây. Loki từ chối dòng cũ hơn 7 ngày
+  (`reject_old_samples_max_age`).
+- 2 lệnh có `level` khác nhau → **2 stream**.
+
+**Đọc lại bằng LogQL:**
+```bash
+curl -s localhost:13100/loki/api/v1/labels | jq -c .data
+curl -s localhost:13100/loki/api/v1/label/level/values | jq -c .data
+curl -s -G localhost:13100/loki/api/v1/query_range --data-urlencode 'query={job="manual"}' --data-urlencode 'since=1h' \
+  | jq -c '.data.result[] | [.stream, .values]'
+curl -s -G localhost:13100/loki/api/v1/query_range --data-urlencode 'query={job="manual"} |= "DB"' --data-urlencode 'since=1h' \
+  | jq -c '.data.result[] | [.stream, .values]'
+```
+- `curl -G --data-urlencode`: gửi tham số trên URL (GET) và tự mã hoá ký tự đặc biệt (`{`, `"`, `|`).
+- `{job="manual"}`: **bộ chọn stream** (bắt buộc, ít nhất 1 nhãn). Kỳ vọng 2 stream.
+- `|= "DB"`: **lọc dòng** chứa chữ `DB`. Kỳ vọng chỉ còn stream `level="error"`.
+- `since=1h`: khoảng thời gian 1 giờ gần nhất (mặc định của `query_range`).
+
+### 4. Prometheus thu metrics của Loki
+
+```bash
+kubectl get --raw '/api/v1/namespaces/monitoring/services/kps-prometheus:9090/proxy/api/v1/query?query=up%7Bnamespace%3D%22logging%22%7D' \
+  | jq -c '.data.result[] | [.metric.job, .metric.pod, .value[1]]'
+kubectl get --raw '/api/v1/namespaces/monitoring/services/kps-prometheus:9090/proxy/api/v1/query?query=loki_ingester_memory_streams' \
+  | jq -c '.data.result[] | [.metric.pod, .value[1]]'
+```
+- Câu 1 là PromQL `up{namespace="logging"}` đã mã hoá URL (`%7B` = `{`, `%3D` = `=`, `%22` = `"`, `%7D` = `}`).
+  Kỳ vọng `["logging/loki","loki-0","1"]`. Target mới có thể mất ~30 s mới xuất hiện.
+- Câu 2: số stream đang nằm trong RAM ingester. Kỳ vọng `2` (2 stream `job="manual"`).
+
+### 5. Thêm datasource Loki vào Grafana
+
+`monitoring/kps-values.yaml` đã thêm `grafana.additionalDataSources` (mục Loki, `uid: loki`). Xem trước những gì
+thay đổi trên cluster, rồi upgrade:
+```bash
+helm template kps oci://ghcr.io/prometheus-community/charts/kube-prometheus-stack --version 96.9.1 -n monitoring \
+  -f monitoring/kps-values.yaml | grep -B3 -A12 'name: Loki'
+helm upgrade kps oci://ghcr.io/prometheus-community/charts/kube-prometheus-stack --version 96.9.1 -n monitoring \
+  -f monitoring/kps-values.yaml
+helm history kps -n monitoring | tail -2
+```
+- Chỉ ConfigMap `kps-grafana-datasource` đổi. Pod Grafana **không restart**: sidecar `grafana-sc-datasources` thấy
+  ConfigMap đổi, ghi file mới rồi gọi API reload của Grafana (giống sidecar dashboard ở 2f).
+- Kỳ vọng `helm history`: revision **4** `deployed`.
+
+Kiểm tra sidecar đã reload:
+```bash
+kubectl -n monitoring logs deploy/kps-grafana -c grafana-sc-datasources --tail=5
+kubectl -n monitoring get pod -l app.kubernetes.io/name=grafana
+```
+- Log có dòng ghi file `datasource.yaml` và dòng gọi reload trả `200`. Pod Grafana vẫn là pod cũ (cột AGE).
+
+Mở Grafana (port-forward như 2c, terminal thứ 3):
+```bash
+kubectl -n monitoring port-forward svc/kps-grafana 13000:80
+```
+1. http://localhost:13000 → **Connections → Data sources → Loki** → kéo xuống bấm **Test**. Kỳ vọng
+   "Data source successfully connected". Không có nút Save vì datasource được provision (`editable: false`).
+2. **Explore** → chọn datasource **Loki** → chế độ **Code** → gõ `{job="manual"}` → **Run query**. Thấy 2 dòng vừa đẩy,
+   kèm biểu đồ số dòng theo thời gian ở trên.
+3. Thử `{job="manual", level="error"}` và `{job="manual"} != "loi"` (`!=` = **không** chứa).
+
+### 6. Tài nguyên
+
+```bash
+kubectl -n logging top pod --containers
+kubectl describe node rke2-master | grep -A6 'Allocated resources'
+```
+- Kỳ vọng `loki` ~100–200Mi RAM khi chưa có log thật, sidecar ~30–60Mi.
+- Master: CPU request +100m (~1495m), RAM request +384Mi (~5560Mi, ~71%).
+
+### Kết quả
+
+| Kiểm tra | Kỳ vọng | Thực tế |
+|---|---|---|
+| `loki-0` | `2/2 Running` trên `rke2-master` | |
+| PVC `storage-loki-0` | 5Gi, `longhorn-db`, `Bound` | |
+| `/ready`, version | `ready`, `3.6.21` | |
+| Push 2 dòng | 204, 204 | |
+| `{job="manual"}` / `\|= "DB"` | 2 stream / 1 stream | |
+| `up{namespace="logging"}` | 1 | |
+| `loki_ingester_memory_streams` | 2 | |
+| kps revision, Grafana pod | 4, không restart | |
+| Datasource Loki Test + Explore | OK, thấy 2 dòng | |
+| RAM `loki` / sidecar | | |
+| Master request CPU / RAM | ~1495m / ~5560Mi | |
+
+Tắt các port-forward (Ctrl+C) khi xong. Hai dòng `job="manual"` để nguyên, 7 ngày sau tự bị xoá (thử retention).
+
+### Gỡ (nếu cần)
+
+```bash
+helm uninstall loki -n logging
+kubectl -n logging delete pvc storage-loki-0       # Retain: helm không xoá PVC, phải xoá tay (mất hết log)
+```
+Bỏ mục Loki trong `grafana.additionalDataSources` của `monitoring/kps-values.yaml` rồi `helm upgrade kps` như bước 5.
+
+### Commit
+
+```bash
+cd ~/hospital-platform
+git add logging/loki-values.yaml monitoring/kps-values.yaml docs/03-logging.md README.md
+git commit -m "Add Loki and Grafana datasource"
 git push
 ```
