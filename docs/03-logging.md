@@ -967,20 +967,21 @@ kubectl describe node rke2-master | grep -A6 'Allocated resources'
 
 | Kiểm tra | Kỳ vọng | Thực tế |
 |---|---|---|
-| Pod `alloy` | 3 pod `2/2`, mỗi node 1 | |
-| Pod `alloy-events` | 1 pod `2/2` trên worker | |
-| `namespace` trong Loki | không có `mongodb` | |
-| `{namespace="kube-system", container="etcd"}` | có log (rule hash static pod) | |
-| `{namespace="openemr"}` | không có `/meta/health/` | |
-| `{job="journal"}` | có log `rke2-server`/`rke2-agent` | |
-| Events | có, nhãn `type`, `kind` | |
-| `log-demo` sau khi xoá | log còn trong Loki, `password=****`, 5 reason Events | |
-| `up{namespace="logging"}` | 5 target = 1 | |
-| `dropped{reason="healthcheck"}` | tăng ~1000/giờ | |
-| Lượng log vào Loki | ~7 MiB/ngày | |
-| Số stream | | |
-| RAM `alloy` (3 pod) / `alloy-events` / `loki` | | |
-| Master request CPU / RAM | ~1525m / ~5738Mi | |
+| Pod `alloy` | 3 pod `2/2`, mỗi node 1 | 3 pod `2/2`, mỗi node 1, restart 0 (cài 08:51, rev 2 lúc 09:44) |
+| Pod `alloy-events` | 1 pod `2/2` trên worker | 1 pod `2/2` trên `rke2-worker` |
+| `namespace` trong Loki | không có `mongodb` | 10 namespace, không có `mongodb` |
+| `{namespace="kube-system", container="etcd"}` | có log (rule hash static pod) | 58 dòng/giờ |
+| `{namespace="openemr"}` | không có `/meta/health/` | 0 dòng health; 3 giờ qua OpenEMR chỉ in health check (3060 dòng) nên Loki không có dòng nào mới |
+| `{job="journal"}` | có log `rke2-server`/`rke2-agent` | 12 giờ: master 366 (`rke2-server`), worker 65, worker-2 64 (`rke2-agent`; worker im lặng từ 01:41) |
+| Events | có, nhãn `type`, `kind` | 44 event/giờ: Pod 39, DaemonSet 3, Deployment 1, ReplicaSet 1 (đều `Normal`) |
+| `log-demo` sau khi xoá | log còn trong Loki, `password=****`, 5 reason Events | còn; `login user=demo password=****`; Scheduled, Pulled, Created, Started, Killing |
+| `up{namespace="logging"}` | 5 target = 1 | 5/5 = 1 (loki, 3 alloy, alloy-events) |
+| `dropped{reason="healthcheck"}` | tăng ~1000/giờ | ~1019/giờ (tổng 8196 sau ~55 phút) |
+| Lượng log vào Loki | ~7 MiB/ngày | ~18 MiB/ngày (rate 30m). Phần lớn là log của chính Loki: mỗi query in 1 dòng `metrics.go` (350 KB/30 phút lúc đang thử Explore); `calico-node` ~108 KB/30 phút. Lúc không ai query sẽ thấp hơn |
+| Dòng cũ bị Loki từ chối lúc cài | chỉ lúc khởi động | 28 581 `too_far_behind` + 2 785 `greater_than_max_sample_age`, chỉ 08:51:08–08:51:13, sau đó 0 |
+| Số stream | | 32 |
+| RAM `alloy` (3 pod) / `alloy-events` / `loki` | | 72–87Mi mỗi pod (+ reloader ~7Mi) / 43Mi / 93Mi + sidecar 75Mi; CPU alloy 9–15m |
+| Master request CPU / RAM | ~1525m / ~5738Mi | 1525m / 5738Mi (khớp); worker 970m/2596Mi, worker-2 820m/2130Mi |
 
 Tắt các port-forward khi xong.
 
