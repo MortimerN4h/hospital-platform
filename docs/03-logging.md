@@ -57,8 +57,8 @@ flowchart LR
 |---|---|
 | 3a | Lý thuyết + xem log thật trên node, đo lượng log để tính dung lượng |
 | 3b | Cài Loki (SingleBinary) + thêm datasource Loki vào Grafana |
-| **3c** | Cài Alloy: thu log pod, journald, Events; gắn nhãn, lọc nhiễu, che mật khẩu |
-| 3d | LogQL trên Grafana; thêm ô log vào dashboard 2f |
+| 3c | Cài Alloy: thu log pod, journald, Events; gắn nhãn, lọc nhiễu, che mật khẩu |
+| **3d** | LogQL trên Grafana; thêm ô log vào dashboard 2f; sửa 3 vấn đề tìm thấy khi dùng thật |
 | 3e | Cài ECK operator, Elasticsearch 1 node + Kibana |
 | 3f | Filebeat → Logstash → Elasticsearch; Kibana: data view, KQL |
 | 3g | Alert từ log: Loki ruler → Alertmanager → Slack; thử phía Kibana |
@@ -1010,5 +1010,382 @@ Log đã gửi vẫn ở trong Loki. Thư mục `/var/lib/alloy` (positions) cò
 cd ~/hospital-platform
 git add logging/alloy/ docs/03-logging.md README.md
 git commit -m "Collect logs with Grafana Alloy"
+git push
+```
+
+---
+
+## 3d. LogQL, ô log trên dashboard, và 3 vấn đề tìm thấy khi dùng thật
+
+Mục tiêu:
+- Viết được LogQL: lọc dòng, tách trường (JSON, logfmt, pattern), đếm thành số liệu như PromQL.
+- Thêm hàng **Log (Loki)** vào dashboard `Hospital platform / Overview` của 2f, vẫn theo kiểu dashboard as code.
+- Sửa 3 vấn đề tìm thấy khi soạn bài này trên dữ liệu thật (ở bước 1).
+- Đo lại lượng log lúc cluster rảnh (3c đo lúc đang thử Explore nên bị đội lên).
+
+### Lý thuyết: một câu LogQL gồm những gì
+
+```mermaid
+flowchart LR
+  S["1. Stream selector<br/>{namespace=&quot;databases&quot;}<br/>(chọn stream theo nhãn, dùng index)"]
+  F["2. Line filter<br/>|= &quot;ERROR&quot;  != &quot;x&quot;  |~ &quot;regex&quot;<br/>(quét chữ thô, nhanh)"]
+  P["3. Parser<br/>| json  | logfmt  | pattern  | regexp<br/>(tách trường từ nội dung)"]
+  LF["4. Label filter<br/>| status >= 500<br/>| detected_level=&quot;error&quot;"]
+  FMT["5. line_format<br/>(viết lại dòng cho dễ đọc)"]
+  S --> F --> P --> LF --> FMT
+  FMT -- "bọc trong count_over_time / rate / sum by" --> M["Metric query<br/>(ra số theo thời gian, vẽ biểu đồ)"]
+```
+
+- **Log query** trả về các dòng log. **Metric query** bọc log query trong một hàm như `count_over_time(...[5m])`,
+  `rate(...)` hoặc `bytes_over_time(...)`, rồi gom bằng `sum by (...)` giống PromQL. Kết quả là số theo thời gian.
+- Bắt buộc có ít nhất 1 matcher trong `{}` không khớp chuỗi rỗng. `{namespace=~".+"}` được, `{}` thì không.
+- Thứ tự viết cho nhanh: thu hẹp bằng **nhãn** trước, rồi **line filter**, rồi mới **parser**. Parser chạy trên
+  mọi dòng còn lại nên đắt nhất.
+
+Ba loại "trường" có thể lọc:
+
+| Loại | Ví dụ | Từ đâu ra | Có index? |
+|---|---|---|---|
+| **Nhãn stream** | `namespace`, `pod`, `container`, `node`, `app`, `job`, `unit`, `stream`, `service_name` | Alloy gắn (3c); riêng `service_name` do Loki 3 tự thêm (lấy từ `app` hoặc `container`) | Có: dùng trong `{}` |
+| **Structured metadata** | `detected_level`, `level` | Loki 3 tự đoán (`discover_log_levels: true`) hoặc Alloy gửi kèm | Không, nhưng lưu sẵn: lọc bằng `\| detected_level="error"` mà không cần parser |
+| **Trường parse** | `status`, `method`, `record_error_severity` | Parser tạo ra lúc query | Không: mỗi lần query phải tách lại |
+
+`detected_level` chỉ là **đoán** dựa trên nội dung như `level=error`, `"level":"error"`, `[ERROR]` hay `E1231`. Bước 1
+cho thấy nó đoán sai ở 2 app.
+
+### Đọc trước: 3 vấn đề tìm thấy khi soạn 3d (31/12)
+
+**Vấn đề 1: `alloy-events` không gửi Event nào từ lúc bật cluster sáng nay.**
+- Log pod lúc 01:27:51: `event watcher exited with error ... failed to configure informers: failed to get server
+  groups: Get "https://10.43.0.1:443/api": dial tcp 10.43.0.1:443: i/o timeout`, rồi `stopping watcher for events`.
+- Lúc node vừa khởi động, mạng pod chưa tới được IP Service của API server khoảng 30 giây. Component
+  `loki.source.kubernetes_events` thử 1 lần, thất bại, dừng hẳn và **không thử lại**. Trong khi đó trang component
+  của Alloy vẫn báo `healthy`, và `last_event_timestamp` là `1970-01-01`, tức chưa từng nhận Event nào.
+- Hậu quả: panel Events trống, và `kubectl get events` vẫn thấy Warning (`FailedMount`, `Unhealthy`...) nhưng Loki
+  không có. Restart pod cũng chỉ là chữa tạm, lần bật cluster sau sẽ lặp lại.
+- Sửa: thêm **init container** `wait-apiserver` (busybox `nc -z`) vào `events-values.yaml`. Nó chờ tới khi API trả
+  lời qua TCP rồi Alloy mới chạy. Init container chạy lại mỗi lần pod được tạo lại, kể cả sau khi node reboot.
+- Bài học: "pod Running, component healthy" chưa chắc là dữ liệu đang chảy. Phải nhìn **dữ liệu ở đầu ra** (3g sẽ
+  thêm alert khi lâu không có Event).
+
+**Vấn đề 2: Loki tự ghi log về chính các query của nó.**
+- Mỗi query Loki in 3–4 dòng info: `caller=metrics.go` (thống kê query), `table_manager.go` ("get or create table")
+  và `engine.go`. Alloy thu các dòng này rồi gửi ngược vào Loki.
+- Đo trong 30 phút có query (31/12): Loki chiếm 447 KB trên tổng ~580 KB. Riêng `metrics.go:237` là 201 KB,
+  `metrics.go:409` 56 KB, `table_manager.go` 51 KB, `engine.go` 25 KB. Mở dashboard có 8 ô log, mỗi 30 s làm mới 1 lần,
+  là Loki tự sinh vài trăm dòng mỗi phút.
+- Sửa: thêm `stage.match` vào `logs.alloy` để bỏ các dòng `level=info` của 3 file đó, với lý do đếm là
+  `loki_query_log`. Thời gian query đã có ở Prometheus (`loki_request_duration_seconds`); dòng warn/error vẫn giữ.
+
+**Vấn đề 3: Loki đoán sai mức log của Postgres và OpenEMR.**
+
+| App | Dòng log | Loki đoán | Thật |
+|---|---|---|---|
+| Postgres (CNPG) | `{"level":"info", ..., "record":{"error_severity":"ERROR","message":"cannot advance replication slot ..."}}` | `info` | `error` |
+| Postgres (CNPG) | `... "error_severity":"FATAL","message":"the database system is starting up"` | `info` | `fatal` |
+| OpenEMR (Apache) | `[Thu Dec 31 01:29:45 2026] [ssl:warn] [pid 1:tid 1] AH01906: ...` | `unknown` | `warn` |
+| OpenEMR (Apache) | `[...] [php:error] [...] PHP Fatal error: ...` | `unknown` | `error` |
+| OpenEMR (Apache) | `127.0.0.1 - - [...] "GET /x HTTP/1.1" 500 ...` | `unknown` | lỗi server |
+
+- CNPG bọc mọi dòng của Postgres trong `"level":"info"`; mức thật nằm sâu trong `record.error_severity`. Apache dùng
+  dạng `[module:level]` mà Loki không nhận ra. Vì vậy ô "dòng mức error" sẽ **bỏ sót lỗi của chính 2 app quan trọng
+  nhất**.
+- Sửa ở Alloy: tách mức thật (`stage.json` cho Postgres, `stage.regex` cho Apache), đổi sang tên của Loki
+  (`debug/info/warn/error/fatal/critical`) bằng `stage.template`, rồi gửi kèm dòng log dưới dạng structured metadata
+  `level` (`stage.structured_metadata`). Với access log: 5xx là `error`, 4xx là `warn`, còn lại `info`.
+- Loki thấy có sẵn `level` thì **dùng nguyên giá trị đó** làm `detected_level`, không đoán nữa. Đã thử trên một Loki
+  3.6.21 chạy tạm: gửi `level=crit` thì Loki ghi `crit` chứ không đổi thành `critical`, nên Alloy phải tự đổi tên.
+- Đã kiểm trước bằng Alloy v1.23.0 + Loki 3.6.21 chạy trong Docker trên bastion, với 9 kiểu dòng Apache và 5 kiểu dòng
+  CNPG: tất cả ra đúng mức. Dòng không khớp regex (vd `Generating a RSA private key`) không bị gắn gì, để Loki đoán
+  như cũ.
+- Chỉ áp dụng cho **dòng mới**; dòng cũ trong Loki giữ mức đã đoán.
+
+### Các quyết định
+
+| # | Quyết định | Lý do |
+|---|---|---|
+| 1 | Sửa `alloy-events` bằng init container chờ API, không dùng liveness probe | Component vẫn báo healthy nên probe không phát hiện được; nguyên nhân là chạy quá sớm |
+| 2 | Bỏ log query của Loki ở Alloy, không hạ `log_level` của Loki xuống warn | Hạ level thì mất cả log info hữu ích (khởi động, compactor, flush) |
+| 3 | Chuẩn hoá mức log ở **collector**, không viết regex riêng trong từng query | Viết 1 lần, mọi query/ô/alert sau này (3g) chỉ cần `detected_level`. 3f làm tương tự ở Logstash để so sánh công bằng |
+| 4 | Không biến `level` thành **nhãn** stream | Nhãn mới nhân số stream lên (mỗi mức 1 stream); structured metadata lọc được mà không tăng stream |
+| 5 | Ô log dùng `$__auto` cho cửa sổ thời gian | Grafana tự chọn theo khoảng thời gian đang xem, giống `$__rate_interval` bên Prometheus |
+| 6 | Thêm hàng Log vào dashboard sẵn có, không tạo dashboard mới | Xem metrics và log cùng 1 màn hình, cùng trục thời gian: alert đỏ ở trên, log lỗi ở dưới |
+
+### 0. Chuẩn bị
+
+```bash
+cd ~/hospital-platform
+git pull
+kubectl -n monitoring port-forward svc/kps-grafana 13000:80        # terminal 1
+kubectl -n openemr port-forward svc/openemr 18081:80               # terminal 2 (dùng ở bài 2.6 và bước 4)
+```
+Mở Grafana `http://localhost:13000` → **Explore** → datasource **Loki** → chế độ **Code**.
+
+### 1. Áp dụng 3 bản sửa
+
+**1a. `alloy-events` chờ API server:**
+```bash
+helm upgrade alloy-events grafana/alloy --version 1.17.0 -n logging \
+  -f logging/alloy/events-values.yaml --set-file alloy.configMap.content=logging/alloy/events.alloy
+kubectl -n logging get pod -l app.kubernetes.io/instance=alloy-events -o wide -w
+```
+- Pod mới hiện `Init:0/1` rồi `2/2 Running` sau vài giây (lúc này API đã sẵn sàng nên chờ rất ngắn). Ctrl+C.
+
+```bash
+kubectl -n logging logs deploy/alloy-events -c wait-apiserver
+```
+- `-c wait-apiserver`: xem log của init container. Kỳ vọng `API server reachable`.
+
+Trên Explore:
+```logql
+{job="integrations/kubernetes/eventhandler"}
+```
+- Lúc khởi động, Alloy đọc toàn bộ Event K8s còn giữ (1 giờ gần nhất), nên thấy ngay vài chục dòng.
+
+**1b + 1c. Bỏ log query của Loki, gắn mức log cho Postgres và OpenEMR:**
+```bash
+helm upgrade alloy grafana/alloy --version 1.17.0 -n logging \
+  -f logging/alloy/logs-values.yaml --set-file alloy.configMap.content=logging/alloy/logs.alloy
+```
+- Chỉ ConfigMap thay đổi, pod **không restart**. Sidecar `config-reloader` thấy file mới và bảo Alloy nạp lại (3c).
+  Chờ khoảng 1 phút (kubelet cập nhật file ConfigMap trong pod theo chu kỳ).
+
+```bash
+kubectl -n logging get pod -l app.kubernetes.io/instance=alloy
+kubectl -n logging logs ds/alloy -c config-reloader --tail=3
+```
+- Cột RESTARTS không đổi. Log reloader có dòng `msg="Reload triggered"` mới (mỗi pod 1 lần).
+
+Kiểm tra bằng PromQL (Grafana → Explore → datasource **Prometheus**), sau vài phút:
+```promql
+sum by (reason) (loki_process_dropped_lines_total)
+```
+- Có thêm `reason="loki_query_log"` và số đang tăng.
+
+### 2. Bài tập LogQL trên dữ liệu thật
+
+Chạy từng câu trên Explore (Loki, Code), khoảng thời gian **Last 6 hours** trừ khi ghi khác. Cột "Thấy gì" là kết quả
+lúc soạn (31/12, sáng vừa bật cluster).
+
+**2.1. Chọn stream bằng nhãn**
+
+| Câu | Thấy gì |
+|---|---|
+| `{namespace="mariadb"}` | Log của 3 pod MariaDB (container `mariadb`, `agent`, `init`) và exporter metrics |
+| `{namespace="mariadb", container="mariadb"}` | Chỉ log server MariaDB (`[Note]`, `[Warning]`, `[ERROR]`) |
+| `{namespace="kube-system", pod=~"etcd-.*\|kube-apiserver-.*"}` | Log control plane: static pod, có được nhờ rule hash của 3c |
+| `{job="journal", unit="rke2-agent.service"}` | Log dịch vụ RKE2 trên 2 worker |
+
+- `=` bằng, `!=` khác, `=~` khớp regex, `!~` không khớp regex. Regex của Loki luôn khớp **cả chuỗi**: `pod=~"etcd"` sẽ
+  không ra gì, phải viết `"etcd-.*"`.
+- Nhìn biểu đồ **Logs volume** phía trên kết quả: số dòng theo thời gian, tô màu theo mức log. Lúc 01:27–01:30 (bật
+  cluster) có một cột cao.
+
+**2.2. Lọc theo nội dung (line filter)**
+
+```logql
+{namespace="mariadb", container="mariadb"} |= "[ERROR]"
+```
+- `|=` là "chứa chuỗi" (phân biệt hoa thường). Lúc soạn: 4 dòng `Slave I/O: error connecting to master
+  'repl@mariadb-0...'` lúc 01:29 khi replica khởi động trước primary. Lỗi tạm thời, tự hết.
+
+```logql
+{namespace="mariadb", container="mariadb"} |= "Slave" != "error"
+```
+- Nối nhiều filter: chứa `Slave` **và** không chứa `error`. Thấy các dòng replica nối lại thành công.
+
+```logql
+{namespace="kube-system"} |~ "(?i)leader ?election|acquired lease"
+```
+- `|~` là regex. `(?i)` bỏ phân biệt hoa thường. Thấy controller-manager và scheduler giành lại lease sau khi bật
+  cluster.
+
+**2.3. Mức log (`detected_level`)**
+
+```logql
+{namespace=~".+"} | detected_level=~"error|fatal|critical"
+```
+- Lọc theo structured metadata, không cần parser. Mở 1 dòng (bấm vào) để xem **Fields**: `detected_level`, và
+  `level` nếu do Alloy gắn.
+- Sau bước 1c, dòng FATAL mới của Postgres sẽ có `detected_level=fatal` thay vì `info`.
+
+**2.4. Tách JSON: log Postgres (CNPG)**
+
+```logql
+{namespace="databases", container="postgres"} | json
+```
+- Bấm vào 1 dòng: thấy các trường `level`, `logger`, `logging_pod`, `record_error_severity`, `record_message`... Parser
+  `json` làm phẳng object lồng nhau bằng dấu `_`, nên `record.error_severity` thành `record_error_severity`.
+
+```logql
+{namespace="databases", container="postgres"} |= "error_severity" | json
+  | record_error_severity=~"WARNING|ERROR|FATAL|PANIC"
+  | line_format "{{.logging_pod}} {{.record_error_severity}}: {{.record_message}}"
+```
+- `|= "error_severity"` lọc trước bằng chữ, nhanh hơn để parser chạy trên mọi dòng.
+- `line_format` viết lại dòng theo template Go: `{{.tên_trường}}`.
+- Lúc soạn thấy: `pg-3 FATAL: the database system is starting up` (client nối vào lúc Postgres đang khởi động) và
+  `pg-1 ERROR: cannot advance replication slot to 0/A4079C78, minimum is 0/A5000110` (replica vừa bật, slot tạm
+  chậm). Cả 2 là lỗi lúc khởi động, tự hết.
+
+**2.5. Tách logfmt: Events K8s**
+
+```logql
+{job="integrations/kubernetes/eventhandler"} | logfmt | reason=~"Killing|Started|BackOff|FailedMount"
+  | line_format "{{.kind}}/{{.name}}  {{.reason}}: {{.msg}}"
+```
+- Event được Alloy ghi dạng `key=value` (logfmt), nên `| logfmt` tách ra `name`, `reason`, `msg`, `count`...
+- Nhãn `type` (Normal/Warning) và `kind` (Pod/Deployment...) đã là nhãn stream (3c), lọc trong `{}` cho nhanh:
+  `{job="integrations/kubernetes/eventhandler", type="Warning"}`.
+
+**2.6. Tách bằng pattern: access log của OpenEMR**
+
+Tạo vài request thật trước: mở `http://localhost:18081`, đăng nhập `admin`, mở vài trang (Calendar, Patient), rồi gọi
+1 URL không tồn tại:
+```bash
+curl -s -o /dev/null -w '%{http_code}\n' http://localhost:18081/khong-co-trang-nay
+```
+- Kỳ vọng `404`.
+
+```logql
+{namespace="openemr", container="openemr"}
+  | pattern `<_> - <_> [<_>] "<method> <path> <_>" <status> <size> <_>`
+  | status >= 400
+  | line_format "{{.method}} {{.path}} -> {{.status}}"
+```
+- `pattern` dễ hơn regex: `<tên>` lấy giá trị vào trường, `<_>` bỏ qua, còn chữ ở giữa (`- `, ` [`, `"`) phải khớp
+  đúng. Dòng access log Apache có dạng
+  `127.0.0.1 - - [31/Dec/2026:03:00:06 +0000] "GET /x HTTP/1.1" 404 196 "-" "curl/8.5.0"`.
+- `status >= 400`: Loki tự hiểu giá trị là số khi so sánh với số.
+- Thấy dòng `GET /khong-co-trang-nay -> 404`. Health check không hiện vì đã bị Alloy bỏ (3c).
+
+**2.7. Metric query: từ log ra số** (khoảng thời gian Last 1 hour)
+
+```logql
+sum by (namespace) (rate({namespace=~".+"} [5m]))
+```
+- Dòng log/giây theo namespace.
+
+```logql
+topk(5, sum by (namespace, container) (bytes_over_time({namespace=~".+"} [1h])))
+```
+- 5 container ghi nhiều byte nhất trong 1 giờ. Đổi Explore sang kiểu **Instant** (Options → Type) để ra 1 bảng.
+
+```logql
+sum by (namespace) (count_over_time({namespace=~".+"} | detected_level=~"error|fatal|critical" [5m]))
+```
+- Số dòng lỗi mỗi 5 phút theo namespace.
+
+```logql
+sum by (status) (count_over_time({namespace="openemr", container="openemr"}
+  | pattern `<_> - <_> [<_>] "<method> <_> <_>" <status> <_>` | status != "" [5m]))
+```
+- Request OpenEMR theo mã HTTP. `status != ""` bỏ các dòng không phải access log (error log Apache).
+
+```logql
+quantile_over_time(0.95, {namespace="openemr", container="openemr"}
+  | pattern `<_> - <_> [<_>] "<_> <_> <_>" <_> <size> <_>` | size != "-" | unwrap size [15m])
+```
+- Kích thước phản hồi p95 (byte). `unwrap size` lấy giá trị của trường làm số; `size != "-"` bỏ phản hồi không có
+  thân (Apache ghi `-`).
+
+- Giống PromQL: `[5m]` là cửa sổ, `sum by` gom nhóm, `topk` lấy top. Khác PromQL: dữ liệu gốc là **dòng log**, Loki đếm
+  lúc query. Khoảng thời gian dài trên nhiều stream thì chậm (3h so sánh với Elasticsearch).
+
+**2.8. Các tính năng của Explore nên thử**
+
+| Tính năng | Ở đâu | Dùng khi |
+|---|---|---|
+| **Live** | nút "Live" góc trên phải | Xem log chảy theo thời gian thực, như `kubectl logs -f` nhưng cho nhiều pod/node cùng lúc |
+| **Show context** | rê chuột vào 1 dòng → biểu tượng context | Xem các dòng trước và sau dòng lỗi trong cùng stream |
+| Lọc nhanh theo nhãn | bấm vào dòng → Fields → kính lúp `+` / `-` | Thêm `| pod="..."` vào query không cần gõ |
+| **Split** | nút "Split" | Màn trái Prometheus (vd `mysql_up`), màn phải Loki (log MariaDB): cùng trục thời gian để đối chiếu |
+
+### 3. Thêm hàng Log vào dashboard
+
+File `monitoring/dashboards/hospital-overview.json` có thêm hàng **Log (Loki)** (id 30–38) ở cuối, datasource
+`uid: loki` (đã khai báo ở 3b):
+
+| Ô | Kiểu | Query (rút gọn) | Đọc thế nào |
+|---|---|---|---|
+| Log mỗi giây theo namespace | timeseries | `sum by (namespace)(rate({namespace=~".+"}[$__auto]))` | Tăng đột biến = app lỗi lặp lại hoặc ai đó bật debug |
+| Dòng mức error theo namespace | cột | `count_over_time(... \| detected_level=~"error\|fatal\|critical")` | Nên gần 0; có cột là xem ô log bên dưới |
+| OpenEMR: request theo mã HTTP | cột | `pattern` + `sum by (status)` | Trống = không ai dùng; 5xx = lỗi server |
+| K8s Warning events theo reason | cột | `{..., type="Warning"} \| logfmt`, `sum by (reason)` | FailedScheduling, FailedMount, Unhealthy, BackOff |
+| Log mức error gần nhất | logs | `{namespace=~".+"} \| detected_level=~"error\|..."` | Bấm 1 dòng xem pod/node |
+| OpenEMR: warning và lỗi | logs | `{namespace="openemr", ...} \| detected_level=~"warn\|error\|..."` | Lỗi Apache/PHP, HTTP 4xx/5xx |
+| K8s Warning events | logs | `\| logfmt \| line_format "{{.kind}}/{{.name}} {{.reason}} ..."` | Dòng gọn thay cho `kubectl get events` |
+| RKE2 journald: warning/error | logs | `{job="journal"} \| detected_level=~"warn\|error\|..."` | Lỗi của rke2-server/agent trên node |
+
+- File JSON được sinh bằng script Python (như 2f), rồi mọi query đã chạy thử trên Loki thật để chắc đúng cú pháp.
+
+```bash
+kubectl apply -k monitoring/dashboards/
+kubectl -n monitoring logs deploy/kps-grafana -c grafana-sc-dashboard --tail=3
+```
+- Như 2f: sidecar thấy ConfigMap đổi, ghi file mới và bảo Grafana nạp lại.
+- Mở dashboard **Hospital platform / Overview**, kéo xuống cuối: hàng **Log (Loki)** gồm 8 ô.
+
+### 4. Tạo sự kiện để thấy trên dashboard
+
+```bash
+kubectl run bad-image --image=busybox:khong-co-tag-nay --restart=Never
+kubectl run err-demo --image=busybox:1.37 --restart=Never -- \
+  sh -c 'for i in 1 2 3 4 5; do echo "level=error msg=\"demo error $i\""; sleep 2; done; sleep 3600'
+curl -s -o /dev/null -w '%{http_code}\n' http://localhost:18081/khong-co-trang-nay
+```
+- `bad-image`: image không tồn tại → Event Warning `Failed` (`ErrImagePull`, rồi `ImagePullBackOff`). Event
+  `BackOff` ("Back-off pulling image") của kubelet là loại **Normal** nên không nằm trong ô Warning.
+- `err-demo`: in 5 dòng `level=error` (Loki tự đoán là error), rồi ngủ để pod còn sống.
+- `curl`: 1 request 404 vào OpenEMR.
+
+Sau khoảng 1 phút, trên dashboard (Last 15 minutes):
+- **K8s Warning events theo reason**: cột `Failed`. Ô **K8s Warning events** có dòng
+  `Pod/bad-image  Failed (x...): Failed to pull image "busybox:khong-co-tag-nay" ...`.
+- **Dòng mức error theo namespace**: cột `default` = 5. Ô **Log mức error gần nhất** có 5 dòng `demo error`.
+- **OpenEMR: request theo mã HTTP**: cột `404`. Ô **OpenEMR: warning và lỗi** có dòng access log 404 (mức `warn`).
+
+Dọn:
+```bash
+kubectl delete pod bad-image err-demo
+```
+
+### 5. Đo lại lượng log lúc rảnh
+
+Đóng Explore và dashboard (để không ai query), chờ **ít nhất 1 giờ**, rồi chạy:
+
+```promql
+sum(rate(loki_distributor_bytes_received_total[1h])) * 86400 / 1048576
+```
+- MiB/ngày Loki nhận, tính trên 1 giờ vừa qua. Kỳ vọng khoảng 5–10 MiB/ngày (3c: ~18 MiB/ngày lúc đang query).
+
+```logql
+topk(8, sum by (namespace, container) (bytes_over_time({namespace=~".+"} [1h])))
+```
+- Container nào ghi nhiều nhất. Lúc soạn: `calico-node` (log `felix/summary.go` mỗi phút trên từng node) và
+  `longhorn-manager` là lớn nhất sau Loki.
+- Chạy câu này **sau cùng**: mỗi query vẫn sinh vài dòng warn/flush ở Loki, nhưng không còn dòng `metrics.go`.
+
+### Kết quả
+
+| Kiểm tra | Kỳ vọng | Thực tế |
+|---|---|---|
+| Init container `wait-apiserver` | log `API server reachable`, pod `2/2` | |
+| Events vào Loki sau khi sửa | có dòng `{job="integrations/kubernetes/eventhandler"}` | |
+| Pod `alloy` sau `helm upgrade` | không restart, reloader `Reload triggered` | |
+| `dropped{reason="loki_query_log"}` | có và tăng | |
+| Dòng FATAL/ERROR Postgres **mới** | `detected_level` = `fatal`/`error` | |
+| Dòng 404 OpenEMR | `detected_level=warn`, panel HTTP có cột 404 | |
+| Bài 2.2–2.6 | chạy được, thấy dòng như mô tả | |
+| Hàng Log trên dashboard | 8 ô, có dữ liệu sau bước 4 | |
+| Lượng log lúc rảnh (1 giờ) | ~5–10 MiB/ngày | |
+| Top container theo byte | | |
+
+### Commit
+
+```bash
+cd ~/hospital-platform
+git add logging/alloy/ monitoring/dashboards/hospital-overview.json docs/03-logging.md
+git commit -m "Add LogQL practice and log panels"
 git push
 ```

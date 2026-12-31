@@ -1,6 +1,6 @@
 // Grafana Alloy config for the DaemonSet "alloy" (step 3c). One pod per node.
 // Reads container logs (/var/log/pods) and journald (rke2-server / rke2-agent) of ITS OWN node,
-// adds labels, drops noise, masks passwords, pushes to Loki.
+// adds labels, drops noise, sets the log level (Postgres, Apache), masks passwords, pushes to Loki.
 // Loaded by:  helm ... --set-file alloy.configMap.content=logging/alloy/logs.alloy
 // Check:      alloy validate logging/alloy/logs.alloy
 //
@@ -109,6 +109,60 @@ loki.process "pods" {
 		selector            = "{namespace=\"openemr\", container=\"openemr\"} |= \"GET /meta/health/\""
 		action              = "drop"
 		drop_counter_reason = "healthcheck"
+	}
+
+	// Loki logs 3-4 info lines for EVERY query it serves (step 3d): query stats (metrics.go),
+	// "get or create table" (table_manager.go), engine (engine.go). Grafana panels and Explore run many
+	// queries, so Loki fills itself with logs about reading logs: ~90% of all bytes while someone queries.
+	// Query latency is already in Prometheus (loki_request_duration_seconds). Warnings and errors are kept.
+	stage.match {
+		selector            = "{namespace=\"logging\", container=\"loki\"} |~ \"level=info .*caller=(metrics|table_manager|engine)\\\\.go\""
+		action              = "drop"
+		drop_counter_reason = "loki_query_log"
+	}
+
+	// Log level (step 3d). Loki 3 guesses "detected_level" from the text (level=error, "level":"error",
+	// [ERROR], E1231 ...). Two apps fool it, so we send the real level as structured metadata "level";
+	// Loki then uses that value AS IS for detected_level, so map it to Loki's names:
+	// debug, info, warn, error, fatal, critical.
+	//
+	// PostgreSQL (CNPG): every line is wrapped in {"level":"info", ... "record":{"error_severity":"ERROR"}},
+	// so ERROR / FATAL showed up as info.
+	stage.match {
+		selector = "{namespace=\"databases\", container=\"postgres\"} |= \"error_severity\""
+
+		stage.json {
+			expressions = {pg_severity = "record.error_severity"}
+		}
+
+		stage.template {
+			source   = "level"
+			template = `{{ $s := .pg_severity }}{{ if eq $s "WARNING" }}warn{{ else if eq $s "ERROR" }}error{{ else if eq $s "FATAL" }}fatal{{ else if eq $s "PANIC" }}critical{{ else if eq $s "LOG" "INFO" "NOTICE" }}info{{ else }}debug{{ end }}`
+		}
+
+		stage.structured_metadata {
+			values = {level = ""}
+		}
+	}
+
+	// OpenEMR (Apache): error log "[time] [module:level] ..." (also PHP errors: [php:error]) and access log
+	// "... \"GET /x HTTP/1.1\" 404 ..." both came out "unknown". Access log: 5xx -> error, 4xx -> warn.
+	// Lines matching neither regex get no level (Loki keeps guessing).
+	stage.match {
+		selector = "{namespace=\"openemr\", container=\"openemr\"}"
+
+		stage.regex {
+			expression = `^\[[^\]]+\] \[[a-z_0-9]+:(?P<apache_level>[a-z0-9]+)\]|^\S+ \S+ \S+ \[[^\]]+\] "[^"]*" (?P<http_status>[0-9]{3}) `
+		}
+
+		stage.template {
+			source   = "level"
+			template = `{{ with .apache_level }}{{ if eq . "emerg" "alert" "crit" }}critical{{ else if eq . "error" }}error{{ else if eq . "warn" }}warn{{ else if eq . "notice" "info" }}info{{ else }}debug{{ end }}{{ else }}{{ with .http_status }}{{ if ge . "500" }}error{{ else if ge . "400" }}warn{{ else }}info{{ end }}{{ end }}{{ end }}`
+		}
+
+		stage.structured_metadata {
+			values = {level = ""}
+		}
 	}
 
 	// Mask secrets: only the captured group (the value) is replaced.

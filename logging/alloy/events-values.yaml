@@ -22,6 +22,25 @@ controller:
   replicas: 1                            # default; 2 replicas would send every event twice
   nodeSelector:                          # default {}: keep master RAM free; if a worker dies the pod moves
     node-role.kubernetes.io/worker: "true"   # and re-lists the events of the last hour (nothing lost)
+  # default []. Step 3d: after a cluster start, the API Service IP (10.43.0.1) was not reachable for the first
+  # ~30 s; loki.source.kubernetes_events failed once ("failed to configure informers ... i/o timeout"),
+  # stopped its watcher and NEVER retried, while the component still reported "healthy" -> no events at all.
+  # Wait here until the API answers on TCP, so Alloy only starts when it can reach it.
+  # Init containers run again whenever the pod is (re)created, e.g. after a node reboot.
+  initContainers:
+    - name: wait-apiserver
+      image: busybox:1.37
+      command:
+        - sh
+        - -c
+        - |
+          until nc -z -w 2 "$KUBERNETES_SERVICE_HOST" "$KUBERNETES_SERVICE_PORT"; do
+            echo "waiting for API server $KUBERNETES_SERVICE_HOST:$KUBERNETES_SERVICE_PORT"; sleep 2
+          done
+          echo "API server reachable"
+      resources:
+        requests: {cpu: 5m, memory: 8Mi}
+        limits: {cpu: 50m, memory: 16Mi}
 
 configReloader:
   enabled: true                          # default
